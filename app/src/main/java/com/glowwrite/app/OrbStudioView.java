@@ -32,6 +32,7 @@ public class OrbStudioView extends ScrollView {
 
     private static final String[] PRESET_ORDER = {
             OrbConfig.PRESET_ECLIPSE,
+            OrbConfig.PRESET_SIRI,
             OrbConfig.PRESET_AURORA,
             OrbConfig.PRESET_SOLAR,
             OrbConfig.PRESET_EMERALD,
@@ -40,7 +41,8 @@ public class OrbStudioView extends ScrollView {
     };
 
     private static final String[][] PATTERN_ITEMS = {
-            {OrbConfig.PATTERN_HORIZON, "Vision Horizon"},
+            {OrbConfig.PATTERN_HORIZON, "App Icon Wave"},
+            {OrbConfig.PATTERN_SIRI, "Siri Silk Waves"},
             {OrbConfig.PATTERN_AURORA, "Dual Aurora"},
             {OrbConfig.PATTERN_BREATHE, "Breathing Core"},
             {OrbConfig.PATTERN_RIPPLE, "Plasma Ripple"},
@@ -150,6 +152,7 @@ public class OrbStudioView extends ScrollView {
         LinearLayout presetRow = new LinearLayout(ctx);
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
 
+        int presetIdx = 0;
         for (String id : PRESET_ORDER) {
             OrbConfig p = OrbConfig.preset(id);
             LinearLayout pCard = new LinearLayout(ctx);
@@ -159,7 +162,16 @@ public class OrbStudioView extends ScrollView {
 
             GlowOrbView thumb = new GlowOrbView(ctx);
             thumb.applyConfig(p);
+            thumb.setAnimationEnabled(false);
+            if (OrbConfig.PRESET_ECLIPSE.equals(id)) {
+                thumb.setStaticPhase(0.0f);
+            } else if (OrbConfig.PRESET_SIRI.equals(id)) {
+                thumb.setStaticPhase(0.35f);
+            } else {
+                thumb.setStaticPhase(0.7f + presetIdx * 0.9f);
+            }
             pCard.addView(thumb, new LinearLayout.LayoutParams(dp(46), dp(46)));
+            presetIdx++;
 
             TextView pName = new TextView(ctx);
             pName.setText(p.getDisplayPresetName());
@@ -283,11 +295,11 @@ public class OrbStudioView extends ScrollView {
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams arLp = matchWrapLp(16);
 
-        Button resetBtn = GlassUi.makeGlassButton(ctx, "Vision Eclipse Default", 12, false);
+        Button resetBtn = GlassUi.makeGlassButton(ctx, "App Icon Default", 12, false);
         resetBtn.setOnClickListener(v -> {
             current = OrbConfig.preset(OrbConfig.PRESET_ECLIPSE);
             commitAndSync();
-            Toast.makeText(ctx, "Vision Eclipse applied", Toast.LENGTH_SHORT).show();
+            Toast.makeText(ctx, "App Icon Eclipse applied", Toast.LENGTH_SHORT).show();
         });
 
         Button doneBtn = GlassUi.makeGlassButton(ctx, "Done", 12, true);

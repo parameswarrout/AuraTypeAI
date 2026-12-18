@@ -25,6 +25,7 @@ public class OrbConfig {
     // Style Presets
     public static final String PRESET_AURORA = "AURORA";
     public static final String PRESET_ECLIPSE = "ECLIPSE";
+    public static final String PRESET_SIRI = "SIRI";
     public static final String PRESET_SOLAR = "SOLAR";
     public static final String PRESET_EMERALD = "EMERALD";
     public static final String PRESET_VIOLET = "VIOLET";
@@ -34,6 +35,7 @@ public class OrbConfig {
     // Oscillation Wave Patterns
     public static final String PATTERN_AURORA = "AURORA";     // Original dual opposing plasma ribbons
     public static final String PATTERN_HORIZON = "HORIZON";   // App-icon glowing plasma equator band
+    public static final String PATTERN_SIRI = "SIRI";         // Multi-harmonic interwoven Siri silk prism waves
     public static final String PATTERN_BREATHE = "BREATHE";   // Expanding/contracting radial core + gentle sway
     public static final String PATTERN_RIPPLE = "RIPPLE";     // Multi-crest energetic interference wave
     public static final String PATTERN_ORBIT = "ORBIT";       // Tilted elliptical light ring orbiting inside
@@ -76,11 +78,20 @@ public class OrbConfig {
             c.presetId = PRESET_ECLIPSE;
             c.wavePattern = PATTERN_HORIZON;
             c.shellMode = SHELL_OBSIDIAN;
-            c.primaryColor = Color.parseColor("#7EC8FF");   // Cool sapphire/ice-blue upper dispersion
-            c.secondaryColor = Color.parseColor("#FFAE38"); // Molten golden-amber lower bloom
+            c.primaryColor = Color.parseColor("#68C2FF");   // Cool sapphire/ice-blue upper dispersion
+            c.secondaryColor = Color.parseColor("#FF9E2C"); // Molten golden-amber lower bloom
             c.speedFactor = 0.90f;
             c.amplitudeFactor = 1.0f;
-            c.glowIntensity = 1.15f;
+            c.glowIntensity = 1.18f;
+        } else if (PRESET_SIRI.equals(id)) {
+            c.presetId = PRESET_SIRI;
+            c.wavePattern = PATTERN_SIRI;
+            c.shellMode = SHELL_OBSIDIAN;
+            c.primaryColor = Color.parseColor("#2E9BFF");   // Electric blue / aqua Siri silk wave
+            c.secondaryColor = Color.parseColor("#FF7A18"); // Fiery orange-gold Siri lower ribbon
+            c.speedFactor = 1.0f;
+            c.amplitudeFactor = 1.05f;
+            c.glowIntensity = 1.18f;
         } else if (PRESET_SOLAR.equals(id)) {
             c.presetId = PRESET_SOLAR;
             c.wavePattern = PATTERN_HORIZON;
@@ -162,7 +173,8 @@ public class OrbConfig {
 
     public String getDisplayPresetName() {
         switch (presetId) {
-            case PRESET_ECLIPSE: return "Vision Eclipse";
+            case PRESET_ECLIPSE: return "App Icon Eclipse";
+            case PRESET_SIRI: return "Siri Prism";
             case PRESET_SOLAR: return "Solar Flare";
             case PRESET_EMERALD: return "Emerald Pulse";
             case PRESET_VIOLET: return "Royal Nebula";
@@ -174,7 +186,8 @@ public class OrbConfig {
 
     public String getDisplayPatternName() {
         switch (wavePattern) {
-            case PATTERN_HORIZON: return "Vision Horizon";
+            case PATTERN_HORIZON: return "App Icon Wave";
+            case PATTERN_SIRI: return "Siri Silk Waves";
             case PATTERN_BREATHE: return "Breathing Core";
             case PATTERN_RIPPLE: return "Plasma Ripple";
             case PATTERN_ORBIT: return "Orbital Ring";

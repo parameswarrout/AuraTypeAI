@@ -1,5 +1,6 @@
 package com.glowwrite.app;
 
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -23,19 +24,30 @@ import com.google.mlkit.genai.prompt.java.GenerativeModelFutures;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Dual-engine 100% offline on-device writing & chat engine for AuraType AI:
  * 1. Gemini Nano (Google AICore, default ~2B system model).
- * 2. Gemma 4 / LiteRT-LM (`.litertlm` / `.task` imported into app storage).
+ * 2. Gemma 4 / LiteRT-LM (`.litertlm` / `.task` imported into app storage)
+ *    with persistent KV-cached multi-turn chat, multi-image vision, Deep Thinking toggle,
+ *    clean cancellation, and RAM auto-unload.
  */
 public class GeminiRewriteEngine {
 
     public static final String ENGINE_AICORE = "aicore";
     public static final String ENGINE_LITERT = "litert";
+    public static final String GEMMA4_DOWNLOAD_URL = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/tree/main";
 
     private static final String PREFS_NAME = "auratype_ai_prefs";
     private static final String KEY_ACTIVE_ENGINE = "active_engine";
@@ -43,6 +55,8 @@ public class GeminiRewriteEngine {
     private static final String KEY_LITERT_NAME = "litert_name";
     private static final String KEY_LITERT_SIZE = "litert_size";
     private static final String KEY_LITERT_USE_GPU = "litert_use_gpu";
+    private static final String KEY_LITERT_THINKING = "litert_thinking";
+    private static final String KEY_LITERT_AUTO_UNLOAD = "litert_auto_unload";
 
     public enum Mode {
         SMART_FIX("Fix & Hinglish"),
@@ -78,10 +92,137 @@ public class GeminiRewriteEngine {
 
     private final Context appContext;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicLong requestSeq = new AtomicLong(0L);
+    private volatile ListenableFuture<GenerateContentResponse> activeAiCoreFuture;
     private GenerativeModelFutures modelFutures;
 
     public GeminiRewriteEngine(Context context) {
         this.appContext = context.getApplicationContext();
+        LiteRtEngineBridge.setAutoUnloadEnabled(isAutoUnloadEnabled());
+        ensureExternalModelsDirExists();
+    }
+
+    public File ensureExternalModelsDirExists() {
+        File extDir = appContext.getExternalFilesDir("models");
+        if (extDir != null && !extDir.exists()) {
+            extDir.mkdirs();
+        }
+        return extDir;
+    }
+
+    public String getExternalModelsDisplayPath() {
+        return "Android/data/" + appContext.getPackageName() + "/files/models/";
+    }
+
+    public boolean scanForLiteRtModel() {
+        ensureExternalModelsDirExists();
+        String path = resolveLiteRtModelPath();
+        if (path.isEmpty()) return false;
+        File f = new File(path);
+        prefs().edit()
+                .putString(KEY_LITERT_PATH, f.getAbsolutePath())
+                .putString(KEY_LITERT_NAME, f.getName())
+                .putLong(KEY_LITERT_SIZE, f.length())
+                .apply();
+        return true;
+    }
+
+    public static final class ModelFileInfo {
+        public final String path;
+        public final String fileName;
+        public final String shortName;
+        public final long sizeBytes;
+        public final boolean readable;
+
+        public ModelFileInfo(String path, String fileName, String shortName, long sizeBytes, boolean readable) {
+            this.path = path;
+            this.fileName = fileName;
+            this.shortName = shortName;
+            this.sizeBytes = sizeBytes;
+            this.readable = readable;
+        }
+    }
+
+    public List<ModelFileInfo> listAvailableLiteRtModels() {
+        Map<String, ModelFileInfo> unique = new LinkedHashMap<>();
+        File[] dirs = new File[]{appContext.getExternalFilesDir("models"), getLiteRtModelsDir()};
+        for (File dir : dirs) {
+            if (dir == null || !dir.exists() || !dir.isDirectory()) continue;
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                if (f == null || !f.isFile() || f.length() <= 0L) continue;
+                String lower = f.getName().toLowerCase(Locale.US);
+                if (!lower.endsWith(".litertlm") && !lower.endsWith(".task")) continue;
+                String key;
+                try {
+                    key = f.getCanonicalPath();
+                } catch (Throwable ignored) {
+                    key = f.getAbsolutePath();
+                }
+                if (!unique.containsKey(key)) {
+                    unique.put(key, new ModelFileInfo(
+                            f.getAbsolutePath(),
+                            f.getName(),
+                            deriveShortModelName(f.getName(), "Gemma 4"),
+                            f.length(),
+                            f.canRead()
+                    ));
+                }
+            }
+        }
+        List<ModelFileInfo> list = new ArrayList<>(unique.values());
+        Collections.sort(list, Comparator.comparing(m -> m.fileName.toLowerCase(Locale.US)));
+        return list;
+    }
+
+    public boolean selectLiteRtModel(String path) {
+        if (path == null || path.trim().isEmpty()) return false;
+        File f = new File(path);
+        if (!f.exists() || !f.isFile() || f.length() <= 0L) return false;
+        String currentLoaded = LiteRtEngineBridge.getLoadedModelPath();
+        if (!currentLoaded.isEmpty() && !currentLoaded.equals(f.getAbsolutePath())) {
+            cancelCurrent();
+            LiteRtEngineBridge.unload();
+        }
+        prefs().edit()
+                .putString(KEY_LITERT_PATH, f.getAbsolutePath())
+                .putString(KEY_LITERT_NAME, f.getName())
+                .putLong(KEY_LITERT_SIZE, f.length())
+                .putString(KEY_ACTIVE_ENGINE, ENGINE_LITERT)
+                .apply();
+        LiteRtEngineBridge.resetChatSession();
+        return true;
+    }
+
+    public boolean isAiCorePackageDisabled() {
+        try {
+            android.content.pm.ApplicationInfo info = appContext.getPackageManager()
+                    .getApplicationInfo("com.google.android.aicore", 0);
+            return info != null && !info.enabled;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean isAiCoreBindingError(String err) {
+        if (err == null) return false;
+        return err.contains("601") || err.contains("BINDING_FAILURE");
+    }
+
+    public String getActiveLiteRtPath() {
+        return resolveLiteRtModelPath();
+    }
+
+    public double getLastTokensPerSec() {
+        return LiteRtEngineBridge.getLastTokensPerSec();
+    }
+
+    public boolean isLiteRtModelReadable() {
+        String path = resolveLiteRtModelPath();
+        if (path.isEmpty()) return false;
+        File f = new File(path);
+        return f.exists() && f.isFile() && f.canRead();
     }
 
     private SharedPreferences prefs() {
@@ -100,6 +241,7 @@ public class GeminiRewriteEngine {
     public void setActiveEngine(String engine) {
         String normalized = ENGINE_LITERT.equals(engine) ? ENGINE_LITERT : ENGINE_AICORE;
         prefs().edit().putString(KEY_ACTIVE_ENGINE, normalized).apply();
+        LiteRtEngineBridge.resetChatSession();
     }
 
     public boolean isLiteRtUseGpu() {
@@ -108,6 +250,48 @@ public class GeminiRewriteEngine {
 
     public void setLiteRtUseGpu(boolean enabled) {
         prefs().edit().putBoolean(KEY_LITERT_USE_GPU, enabled).apply();
+    }
+
+    public boolean isLiteRtThinkingEnabled() {
+        return prefs().getBoolean(KEY_LITERT_THINKING, false);
+    }
+
+    public void setLiteRtThinkingEnabled(boolean enabled) {
+        prefs().edit().putBoolean(KEY_LITERT_THINKING, enabled).apply();
+    }
+
+    public boolean isAutoUnloadEnabled() {
+        return prefs().getBoolean(KEY_LITERT_AUTO_UNLOAD, true);
+    }
+
+    public void setAutoUnloadEnabled(boolean enabled) {
+        prefs().edit().putBoolean(KEY_LITERT_AUTO_UNLOAD, enabled).apply();
+        LiteRtEngineBridge.setAutoUnloadEnabled(enabled);
+    }
+
+    public void resetChatSession() {
+        LiteRtEngineBridge.resetChatSession();
+    }
+
+    public void cancelCurrent() {
+        requestSeq.incrementAndGet();
+        LiteRtEngineBridge.cancel();
+        ListenableFuture<GenerateContentResponse> fut = activeAiCoreFuture;
+        if (fut != null) {
+            try {
+                fut.cancel(true);
+            } catch (Throwable ignored) {
+            }
+            activeAiCoreFuture = null;
+        }
+    }
+
+    public void onTrimMemory(int level) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+                || (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                && level < ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)) {
+            LiteRtEngineBridge.unloadIfIdle();
+        }
     }
 
     public String getActiveModelShortLabel() {
@@ -211,13 +395,17 @@ public class GeminiRewriteEngine {
                 return;
             }
             LiteRtEngineBridge.unload();
-            File dir = getLiteRtModelsDir();
-            String ext = (displayName != null && displayName.toLowerCase().endsWith(".task"))
-                    ? ".task"
-                    : ".litertlm";
-            deleteDirContents(dir);
-            File destFile = new File(dir, "active_model" + ext);
-            File tmpFile = new File(dir, "active_model.tmp");
+            File extDir = ensureExternalModelsDirExists();
+            File dir = (extDir != null && extDir.exists() && extDir.canWrite()) ? extDir : getLiteRtModelsDir();
+            String safeBase = (displayName != null && !displayName.trim().isEmpty())
+                    ? displayName.trim().replaceAll("[^a-zA-Z0-9._-]", "_")
+                    : "gemma-4-E4B-it.litertlm";
+            if (!safeBase.toLowerCase().endsWith(".litertlm") && !safeBase.toLowerCase().endsWith(".task")) {
+                safeBase = safeBase + ".litertlm";
+            }
+            File destFile = new File(dir, safeBase);
+            File tmpFile = new File(dir, safeBase + ".tmp");
+            if (tmpFile.exists()) tmpFile.delete();
 
             try (InputStream is = appContext.getContentResolver().openInputStream(uri)) {
                 if (is == null) {
@@ -247,26 +435,27 @@ public class GeminiRewriteEngine {
 
                 if (destFile.exists()) destFile.delete();
                 if (!tmpFile.renameTo(destFile)) {
-                    throw new IllegalStateException("Could not save imported model in private storage.");
+                    throw new IllegalStateException("Could not save model into AuraType models folder.");
                 }
 
                 String finalName = (displayName != null && !displayName.trim().isEmpty())
                         ? displayName.trim()
-                        : ("model" + ext);
+                        : safeBase;
 
                 prefs().edit()
                         .putString(KEY_LITERT_PATH, destFile.getAbsolutePath())
                         .putString(KEY_LITERT_NAME, finalName)
                         .putLong(KEY_LITERT_SIZE, totalCopied)
+                        .putString(KEY_ACTIVE_ENGINE, ENGINE_LITERT)
                         .apply();
 
                 if (callback != null) {
-                    callback.onDone(true, "Imported " + deriveShortModelName(finalName, "Gemma 4") + " ready to switch!");
+                    callback.onDone(true, deriveShortModelName(finalName, "Gemma 4") + " saved in AuraType data and activated!");
                 }
             } catch (Throwable t) {
                 if (tmpFile.exists()) tmpFile.delete();
                 if (callback != null) {
-                    callback.onDone(false, "Import failed: " + describeError(t));
+                    callback.onDone(false, "Could not add model: " + describeError(t));
                 }
             }
         });
@@ -286,7 +475,7 @@ public class GeminiRewriteEngine {
     }
 
     public void unloadLiteRtModel(LiteRtCallback callback) {
-        LiteRtEngineBridge.cancel();
+        cancelCurrent();
         executor.execute(() -> {
             LiteRtEngineBridge.unload();
             System.gc();
@@ -297,7 +486,7 @@ public class GeminiRewriteEngine {
     }
 
     public void clearLiteRtModel(LiteRtCallback callback) {
-        LiteRtEngineBridge.cancel();
+        cancelCurrent();
         prefs().edit()
                 .remove(KEY_LITERT_PATH)
                 .remove(KEY_LITERT_NAME)
@@ -308,9 +497,13 @@ public class GeminiRewriteEngine {
             LiteRtEngineBridge.unload();
             deleteDirContents(getLiteRtModelsDir());
             deleteDirContents(getLiteRtCacheDir());
+            File extDir = appContext.getExternalFilesDir("models");
+            if (extDir != null && extDir.exists()) {
+                deleteDirContents(extDir);
+            }
             System.gc();
             if (callback != null) {
-                callback.onDone(true, "Cleared imported model. Switched back to Gemini Nano.");
+                callback.onDone(true, "Removed local Gemma 4 model. Switched back to Gemini Nano.");
             }
         });
     }
@@ -318,7 +511,11 @@ public class GeminiRewriteEngine {
     private String ensureLiteRtLoadedSync() {
         String modelPath = resolveLiteRtModelPath();
         if (modelPath.isEmpty()) {
-            return "No .litertlm model imported yet. Open Setup and import your Gemma 4 .litertlm file, or switch back to Gemini Nano.";
+            return "Gemma 4 model not downloaded yet. Open Models & Orb to download gemma-4-E4B-it.litertlm into " + getExternalModelsDisplayPath();
+        }
+        File f = new File(modelPath);
+        if (!f.canRead()) {
+            return "Cannot read model file (" + f.getName() + "): permission denied. Open Models & Orb and select the downloaded file to place it cleanly in AuraType data.";
         }
         try {
             LiteRtEngineBridge.initialize(
@@ -401,26 +598,106 @@ public class GeminiRewriteEngine {
     }
 
     public void rewrite(String inputText, Mode mode, RewriteCallback callback) {
+        String trimmed = inputText != null ? inputText.trim() : "";
+        if (trimmed.isEmpty()) {
+            if (callback != null) {
+                callback.onResult(false, "", "Type a few words in the message box first.", 0L);
+            }
+            return;
+        }
+        String prompt = buildPrompt(trimmed, mode != null ? mode : Mode.SMART_FIX);
+        runOneShotPrompt(prompt, true, callback);
+    }
+
+    public void rewriteWithInstruction(String inputText, String customInstruction, RewriteCallback callback) {
+        String trimmed = inputText != null ? inputText.trim() : "";
+        String instr = customInstruction != null ? customInstruction.trim() : "";
+        if (trimmed.isEmpty() && instr.isEmpty()) {
+            if (callback != null) {
+                callback.onResult(false, "", "Enter text or an instruction first.", 0L);
+            }
+            return;
+        }
+        String prompt;
+        if (trimmed.isEmpty()) {
+            prompt = instr
+                    + "\nRules: Return ONLY the final message text ready to send. Do NOT add quotes, labels, or explanations.";
+        } else {
+            prompt = "Follow this instruction for the message below: " + instr
+                    + "\nRules: Return ONLY the final rewritten message text. Do NOT add quotes, labels, or explanations.\n\n"
+                    + "Message:\n" + trimmed;
+        }
+        runOneShotPrompt(prompt, true, callback);
+    }
+
+    public void analyzeScreen(Bitmap screenshot, String userPrompt, RewriteCallback callback) {
+        if (screenshot == null || screenshot.isRecycled()) {
+            if (callback != null) {
+                callback.onResult(false, "", "No screen capture available.", 0L);
+            }
+            return;
+        }
+        final boolean useLiteRt = isLiteRtSelected();
+        final Bitmap prepared = prepareBitmapForAi(screenshot, useLiteRt ? 896 : 1024);
+        final String prompt = (userPrompt != null && !userPrompt.trim().isEmpty())
+                ? userPrompt.trim()
+                : "Explain what is shown on this screen clearly and concisely, or summarize the key points.";
+        cancelCurrent();
+        final long reqId = requestSeq.get();
         executor.execute(() -> {
+            if (reqId != requestSeq.get()) {
+                if (prepared != null && !prepared.isRecycled()) prepared.recycle();
+                return;
+            }
             long startMs = System.currentTimeMillis();
             try {
-                String trimmed = inputText != null ? inputText.trim() : "";
-                if (trimmed.isEmpty()) {
-                    if (callback != null) {
-                        callback.onResult(false, "", "Type a few words in the message box first.", 0L);
-                    }
-                    return;
+                if (useLiteRt) {
+                    List<Bitmap> imgs = prepared != null ? Collections.singletonList(prepared) : Collections.emptyList();
+                    executeLiteRtOneShot(reqId, prompt, imgs, false, false, startMs, callback);
+                } else {
+                    executeAiCore(reqId, prompt, prepared, false, startMs, callback);
                 }
-
-                String prompt = buildPrompt(trimmed, mode != null ? mode : Mode.SMART_FIX);
-
-                if (isLiteRtSelected()) {
-                    executeLiteRt(prompt, null, true, true, startMs, callback);
-                    return;
-                }
-
-                executeAiCore(prompt, null, true, startMs, callback);
             } catch (Throwable t) {
+                if (reqId != requestSeq.get()) return;
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                if (callback != null) {
+                    callback.onResult(false, "", describeError(cause), System.currentTimeMillis() - startMs);
+                }
+            } finally {
+                if (prepared != null && !prepared.isRecycled()) prepared.recycle();
+            }
+        });
+    }
+
+    public void suggestReplies(String conversationContext, RewriteCallback callback) {
+        String ctx = conversationContext != null ? conversationContext.trim() : "";
+        if (ctx.isEmpty()) {
+            if (callback != null) {
+                callback.onResult(false, "", "No recent chat messages visible to reply to.", 0L);
+            }
+            return;
+        }
+        String prompt = "Based on the recent chat messages below, write 3 short, natural reply options the user can send right now. "
+                + "Match the language/style (English or Hinglish) of the chat.\n"
+                + "Rules: Return EXACTLY 3 lines, one reply per line. No numbering, no bullets, no quotes, no extra commentary.\n\n"
+                + "Recent messages:\n" + ctx;
+        runOneShotPrompt(prompt, false, callback);
+    }
+
+    private void runOneShotPrompt(String prompt, boolean cleanOutput, RewriteCallback callback) {
+        cancelCurrent();
+        final long reqId = requestSeq.get();
+        executor.execute(() -> {
+            if (reqId != requestSeq.get()) return;
+            long startMs = System.currentTimeMillis();
+            try {
+                if (isLiteRtSelected()) {
+                    executeLiteRtOneShot(reqId, prompt, null, cleanOutput, false, startMs, callback);
+                } else {
+                    executeAiCore(reqId, prompt, null, cleanOutput, startMs, callback);
+                }
+            } catch (Throwable t) {
+                if (reqId != requestSeq.get()) return;
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 if (callback != null) {
                     callback.onResult(false, "", describeError(cause), System.currentTimeMillis() - startMs);
@@ -430,104 +707,156 @@ public class GeminiRewriteEngine {
     }
 
     public void chat(String userMessage, String recentHistory, RewriteCallback callback) {
-        chatMultimodal(userMessage, recentHistory, null, callback);
+        chatMultimodal(userMessage, recentHistory, (List<Bitmap>) null, callback);
     }
 
     public void chatMultimodal(String userMessage, String recentHistory, Bitmap imageBitmap, RewriteCallback callback) {
-        final Bitmap safeBmp = prepareBitmapForAi(imageBitmap, 1024);
+        List<Bitmap> list = imageBitmap != null ? Collections.singletonList(imageBitmap) : null;
+        chatMultimodal(userMessage, recentHistory, list, callback);
+    }
+
+    public void chatMultimodal(String userMessage, String recentHistory, List<Bitmap> images, RewriteCallback callback) {
+        final boolean useLiteRt = isLiteRtSelected();
+        final int targetDim = useLiteRt ? 896 : 1024;
+        final List<Bitmap> preparedImages = new ArrayList<>();
+        if (images != null) {
+            int limit = useLiteRt ? LiteRtEngineBridge.MAX_IMAGES_PER_TURN : 1;
+            for (Bitmap src : images) {
+                if (preparedImages.size() >= limit) break;
+                Bitmap clean = prepareBitmapForAi(src, targetDim);
+                if (clean != null) preparedImages.add(clean);
+            }
+        }
+
+        cancelCurrent();
+        final long reqId = requestSeq.get();
+
         executor.execute(() -> {
+            if (reqId != requestSeq.get()) {
+                recycleBitmaps(preparedImages);
+                return;
+            }
             long startMs = System.currentTimeMillis();
             try {
                 String trimmed = userMessage != null ? userMessage.trim() : "";
-                if (trimmed.isEmpty() && safeBmp == null) {
-                    if (callback != null) callback.onResult(false, "", "Type a message or attach an image/PDF first.", 0L);
+                if (trimmed.isEmpty() && preparedImages.isEmpty()) {
+                    if (callback != null) {
+                        callback.onResult(false, "", "Type a message or attach an image/PDF first.", 0L);
+                    }
                     return;
                 }
                 if (trimmed.isEmpty()) {
                     trimmed = "Understand this attached image or document and explain all important details clearly.";
                 }
 
-                String engineName = isLiteRtSelected() ? getLiteRtShortName() : "Google Gemini Nano";
-                String prompt = "You are AuraType, a helpful, concise, smart offline assistant running on-device via " + engineName + ".\n"
-                        + "Answer clearly and naturally. If the user writes in Hinglish or asks for writing/document help, respond helpfully."
+                String engineName = useLiteRt ? getLiteRtShortName() : "Google Gemini Nano";
+                String systemPrompt = "You are AuraType, a helpful, concise, smart offline assistant running on-device via " + engineName + ". "
+                        + "Answer clearly and naturally using clean formatting when helpful. "
+                        + "If the user writes in Hinglish or asks for writing/document help, respond helpfully.";
+
+                if (useLiteRt) {
+                    executeLiteRtChat(
+                            reqId,
+                            systemPrompt,
+                            trimmed,
+                            recentHistory,
+                            preparedImages,
+                            isLiteRtThinkingEnabled(),
+                            startMs,
+                            callback
+                    );
+                    return;
+                }
+
+                String aiCorePrompt = systemPrompt
                         + (recentHistory != null && !recentHistory.isEmpty()
                             ? "\n\nRecent conversation:\n" + recentHistory
                             : "")
                         + "\n\nUser: " + trimmed
                         + "\nAssistant:";
 
-                if (isLiteRtSelected()) {
-                    executeLiteRt(prompt, safeBmp, false, true, startMs, callback);
-                    return;
-                }
-
-                executeAiCore(prompt, safeBmp, false, startMs, callback);
+                Bitmap firstImg = preparedImages.isEmpty() ? null : preparedImages.get(0);
+                executeAiCore(reqId, aiCorePrompt, firstImg, false, startMs, callback);
             } catch (Throwable t) {
-                if (safeBmp != null && !safeBmp.isRecycled()) {
-                    safeBmp.recycle();
-                }
+                if (reqId != requestSeq.get()) return;
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 if (callback != null) {
                     callback.onResult(false, "", describeError(cause), System.currentTimeMillis() - startMs);
                 }
+            } finally {
+                recycleBitmaps(preparedImages);
             }
         });
     }
 
     private void executeAiCore(
+            long reqId,
             String prompt,
             Bitmap imageBitmap,
             boolean cleanOutput,
             long startMs,
             RewriteCallback callback
     ) throws Exception {
-        try {
-            GenerativeModelFutures futures = getOrCreateModel();
-            int status = futures.checkStatus().get();
-            if (status != FeatureStatus.AVAILABLE) {
+        GenerativeModelFutures futures = getOrCreateModel();
+        int status = futures.checkStatus().get();
+        if (reqId != requestSeq.get()) return;
+        if (status != FeatureStatus.AVAILABLE) {
+            if (callback != null) {
+                callback.onResult(
+                        false,
+                        "",
+                        "Gemini Nano status: " + mapStatus(status) + ". Open AuraType AI to prepare it or switch to Gemma 4.",
+                        System.currentTimeMillis() - startMs
+                );
+            }
+            return;
+        }
+
+        boolean usedMultimodal = imageBitmap != null && !imageBitmap.isRecycled();
+        StringBuilder streamed = new StringBuilder();
+        GenerateContentResponse response;
+
+        if (usedMultimodal) {
+            try {
+                GenerateContentRequest req = new GenerateContentRequest.Builder(
+                        new ImagePart(imageBitmap),
+                        new TextPart(prompt)
+                ).build();
+                ListenableFuture<GenerateContentResponse> fut = futures.generateContent(req, chunk -> {
+                    if (reqId != requestSeq.get()) return;
+                    if (chunk != null && callback != null) {
+                        streamed.append(chunk);
+                        String text = streamed.toString();
+                        callback.onChunk(cleanOutput ? cleanModelOutput(text) : text.trim());
+                    }
+                });
+                activeAiCoreFuture = fut;
+                response = fut.get();
+            } catch (CancellationException | InterruptedException cancelled) {
+                if (reqId == requestSeq.get() && callback != null) {
+                    callback.onResult(false, "", "Stopped.", System.currentTimeMillis() - startMs);
+                }
+                return;
+            } catch (Throwable multimodalErr) {
+                if (reqId != requestSeq.get()) return;
                 if (callback != null) {
                     callback.onResult(
                             false,
                             "",
-                            "Gemini Nano status: " + mapStatus(status) + ". Open AuraType AI to prepare it or switch to Gemma 4.",
+                            "Gemini Nano image input is not supported on this device (" + describeError(multimodalErr) + "). Switch to Gemma 4 for image/PDF vision.",
                             System.currentTimeMillis() - startMs
                     );
                 }
                 return;
+            } finally {
+                activeAiCoreFuture = null;
             }
-
-            boolean usedMultimodal = imageBitmap != null && !imageBitmap.isRecycled();
-            StringBuilder streamed = new StringBuilder();
-            GenerateContentResponse response = null;
-
-            if (usedMultimodal) {
-                try {
-                    GenerateContentRequest req = new GenerateContentRequest.Builder(
-                            new ImagePart(imageBitmap),
-                            new TextPart(prompt)
-                    ).build();
-                    response = futures.generateContent(req, chunk -> {
-                        if (chunk != null && callback != null) {
-                            streamed.append(chunk);
-                            String text = streamed.toString();
-                            callback.onChunk(cleanOutput ? cleanModelOutput(text) : text.trim());
-                        }
-                    }).get();
-                } catch (Throwable multimodalErr) {
-                    if (callback != null) {
-                        callback.onResult(
-                                false,
-                                "",
-                                "Gemini Nano image input is not supported on this device (" + describeError(multimodalErr) + "). Switch to Gemma 4 for image/PDF vision.",
-                                System.currentTimeMillis() - startMs
-                        );
-                    }
-                    return;
-                }
-            } else {
-                ListenableFuture<GenerateContentResponse> future = futures.generateContent(
+        } else {
+            try {
+                ListenableFuture<GenerateContentResponse> fut = futures.generateContent(
                         prompt,
                         chunk -> {
+                            if (reqId != requestSeq.get()) return;
                             if (chunk != null && callback != null) {
                                 streamed.append(chunk);
                                 String text = streamed.toString();
@@ -535,121 +864,219 @@ public class GeminiRewriteEngine {
                             }
                         }
                 );
-                response = future.get();
-            }
-
-            long elapsed = System.currentTimeMillis() - startMs;
-
-            String resultText = "";
-            if (response != null) {
-                List<Candidate> cands = response.getCandidates();
-                if (cands != null && !cands.isEmpty() && cands.get(0).getText() != null) {
-                    resultText = cands.get(0).getText();
-                }
-            }
-            if (resultText.isEmpty() && streamed.length() > 0) {
-                resultText = streamed.toString();
-            }
-
-            String cleaned = cleanOutput ? cleanModelOutput(resultText) : resultText.trim();
-            if (cleaned.isEmpty()) {
-                if (callback != null) {
-                    callback.onResult(false, "", "Gemini Nano returned empty text.", elapsed);
+                activeAiCoreFuture = fut;
+                response = fut.get();
+            } catch (CancellationException | InterruptedException cancelled) {
+                if (reqId == requestSeq.get() && callback != null) {
+                    callback.onResult(false, "", "Stopped.", System.currentTimeMillis() - startMs);
                 }
                 return;
+            } finally {
+                activeAiCoreFuture = null;
             }
+        }
 
+        if (reqId != requestSeq.get()) return;
+        long elapsed = System.currentTimeMillis() - startMs;
+
+        String resultText = "";
+        if (response != null) {
+            List<Candidate> cands = response.getCandidates();
+            if (cands != null && !cands.isEmpty() && cands.get(0).getText() != null) {
+                resultText = cands.get(0).getText();
+            }
+        }
+        if (resultText.isEmpty() && streamed.length() > 0) {
+            resultText = streamed.toString();
+        }
+
+        String cleaned = cleanOutput ? cleanModelOutput(resultText) : resultText.trim();
+        if (cleaned.isEmpty()) {
             if (callback != null) {
-                callback.onResult(true, cleaned, usedMultimodal ? "Gemini Nano · Vision" : "Gemini Nano · NPU", elapsed);
+                callback.onResult(false, "", "Gemini Nano returned empty text.", elapsed);
             }
-        } finally {
-            if (imageBitmap != null && !imageBitmap.isRecycled()) {
-                imageBitmap.recycle();
-            }
+            return;
+        }
+
+        if (callback != null) {
+            callback.onResult(true, cleaned, usedMultimodal ? "Gemini Nano · Vision" : "Gemini Nano · NPU", elapsed);
         }
     }
 
-    private void executeLiteRt(
+    private void executeLiteRtOneShot(
+            long reqId,
             String prompt,
-            Bitmap imageBitmap,
+            List<Bitmap> images,
             boolean cleanOutput,
-            boolean disableThinking,
+            boolean enableThinking,
             long startMs,
             RewriteCallback callback
     ) {
-        Bitmap scaledInput = null;
+        if (!prepareLiteRtForExecution(reqId, images, startMs, callback)) return;
+
         try {
-            if (!LiteRtEngineBridge.isLoaded()) {
-                if (callback != null) {
-                    callback.onChunk("Loading " + getLiteRtShortName() + " into RAM...");
-                }
-                String loadErr = ensureLiteRtLoadedSync();
-                if (!loadErr.isEmpty()) {
-                    if (callback != null) {
-                        callback.onResult(false, "", loadErr, System.currentTimeMillis() - startMs);
-                    }
-                    return;
-                }
-            }
-
-            boolean usedVision = false;
-            if (imageBitmap != null && !imageBitmap.isRecycled()) {
-                if (!LiteRtEngineBridge.isVisionSupported()) {
-                    if (callback != null) {
-                        callback.onResult(
-                                false,
-                                "",
-                                getLiteRtShortName() + " loaded in text-only mode (vision backend unavailable on this device).",
-                                System.currentTimeMillis() - startMs
-                        );
-                    }
-                    return;
-                }
-                scaledInput = prepareBitmapForAi(imageBitmap, 896);
-                usedVision = scaledInput != null;
-                if (usedVision && callback != null) {
-                    callback.onChunk("Reading image with " + getLiteRtShortName() + " Vision...");
-                }
-            }
-
+            boolean usedVision = images != null && !images.isEmpty();
             final long[] lastEmit = {0L};
-            String rawResult = LiteRtEngineBridge.generate(prompt, scaledInput, disableThinking, (chunk, accumulated) -> {
+            String rawResult = LiteRtEngineBridge.generateOneShot(prompt, images, enableThinking, (chunk, accumulated, thinking) -> {
+                if (reqId != requestSeq.get() || callback == null) return;
                 long now = System.currentTimeMillis();
-                if (callback != null && now - lastEmit[0] >= 65L) {
+                if (now - lastEmit[0] >= 55L) {
                     lastEmit[0] = now;
-                    callback.onChunk(cleanOutput ? cleanModelOutput(accumulated) : stripThoughtTags(accumulated).trim());
+                    if (thinking) {
+                        callback.onChunk("Thinking deeply on " + getLiteRtShortName() + "...");
+                    } else {
+                        String display = cleanOutput ? cleanModelOutput(accumulated) : stripThoughtTags(accumulated).trim();
+                        if (!display.isEmpty()) callback.onChunk(display);
+                    }
                 }
             });
 
-            long elapsed = System.currentTimeMillis() - startMs;
-            String cleaned = cleanOutput ? cleanModelOutput(rawResult) : stripThoughtTags(rawResult).trim();
-            if (cleaned.isEmpty()) {
-                if (callback != null) {
-                    callback.onResult(false, "", getLiteRtShortName() + " returned empty text.", elapsed);
-                }
-                return;
-            }
-
-            String backend = LiteRtEngineBridge.getActiveBackendLabel();
-            String info = getLiteRtShortName()
-                    + (usedVision ? " · Vision" : "")
-                    + (backend.isEmpty() ? "" : " · " + backend);
-            if (callback != null) {
-                callback.onResult(true, cleaned, info, elapsed);
+            if (reqId != requestSeq.get()) return;
+            deliverLiteRtSuccess(rawResult, cleanOutput, usedVision, enableThinking, startMs, callback);
+        } catch (InterruptedException stopped) {
+            if (reqId == requestSeq.get() && callback != null) {
+                callback.onResult(false, "", "Stopped.", System.currentTimeMillis() - startMs);
             }
         } catch (Throwable t) {
+            if (reqId != requestSeq.get()) return;
             Throwable cause = t.getCause() != null ? t.getCause() : t;
             if (callback != null) {
                 callback.onResult(false, "", describeError(cause), System.currentTimeMillis() - startMs);
             }
-        } finally {
-            if (scaledInput != null && !scaledInput.isRecycled()) {
-                scaledInput.recycle();
+        }
+    }
+
+    private void executeLiteRtChat(
+            long reqId,
+            String systemPrompt,
+            String userPrompt,
+            String fallbackHistory,
+            List<Bitmap> images,
+            boolean enableThinking,
+            long startMs,
+            RewriteCallback callback
+    ) {
+        if (!prepareLiteRtForExecution(reqId, images, startMs, callback)) return;
+
+        try {
+            boolean usedVision = images != null && !images.isEmpty();
+            final long[] lastEmit = {0L};
+            String rawResult = LiteRtEngineBridge.generateChat(
+                    systemPrompt,
+                    userPrompt,
+                    fallbackHistory,
+                    images,
+                    enableThinking,
+                    (chunk, accumulated, thinking) -> {
+                        if (reqId != requestSeq.get() || callback == null) return;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit[0] >= 55L) {
+                            lastEmit[0] = now;
+                            if (thinking) {
+                                callback.onChunk("Thinking deeply on " + getLiteRtShortName() + "...");
+                            } else {
+                                String display = stripThoughtTags(accumulated).trim();
+                                if (!display.isEmpty()) callback.onChunk(display);
+                            }
+                        }
+                    }
+            );
+
+            if (reqId != requestSeq.get()) return;
+            deliverLiteRtSuccess(rawResult, false, usedVision, enableThinking, startMs, callback);
+        } catch (InterruptedException stopped) {
+            if (reqId == requestSeq.get() && callback != null) {
+                callback.onResult(false, "", "Stopped.", System.currentTimeMillis() - startMs);
             }
-            if (imageBitmap != null && !imageBitmap.isRecycled()) {
-                imageBitmap.recycle();
+        } catch (Throwable t) {
+            if (reqId != requestSeq.get()) return;
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            if (callback != null) {
+                callback.onResult(false, "", describeError(cause), System.currentTimeMillis() - startMs);
             }
         }
+    }
+
+    private boolean prepareLiteRtForExecution(
+            long reqId,
+            List<Bitmap> images,
+            long startMs,
+            RewriteCallback callback
+    ) {
+        if (!LiteRtEngineBridge.isLoaded()) {
+            if (reqId == requestSeq.get() && callback != null) {
+                callback.onChunk("Loading " + getLiteRtShortName() + " into RAM...");
+            }
+            String loadErr = ensureLiteRtLoadedSync();
+            if (reqId != requestSeq.get()) return false;
+            if (!loadErr.isEmpty()) {
+                if (callback != null) {
+                    callback.onResult(false, "", loadErr, System.currentTimeMillis() - startMs);
+                }
+                return false;
+            }
+        }
+
+        if (images != null && !images.isEmpty()) {
+            if (!LiteRtEngineBridge.isVisionSupported()) {
+                if (callback != null) {
+                    callback.onResult(
+                            false,
+                            "",
+                            getLiteRtShortName() + " loaded in text-only mode (vision backend unavailable on this device).",
+                            System.currentTimeMillis() - startMs
+                    );
+                }
+                return false;
+            }
+            if (reqId == requestSeq.get() && callback != null) {
+                String label = images.size() > 1
+                        ? ("Reading " + images.size() + " pages with " + getLiteRtShortName() + " Vision...")
+                        : ("Reading image with " + getLiteRtShortName() + " Vision...");
+                callback.onChunk(label);
+            }
+        }
+        return true;
+    }
+
+    private void deliverLiteRtSuccess(
+            String rawResult,
+            boolean cleanOutput,
+            boolean usedVision,
+            boolean usedThinking,
+            long startMs,
+            RewriteCallback callback
+    ) {
+        long elapsed = System.currentTimeMillis() - startMs;
+        String cleaned = cleanOutput ? cleanModelOutput(rawResult) : stripThoughtTags(rawResult).trim();
+        if (cleaned.isEmpty()) {
+            if (callback != null) {
+                callback.onResult(false, "", getLiteRtShortName() + " returned empty text.", elapsed);
+            }
+            return;
+        }
+
+        String backend = LiteRtEngineBridge.getActiveBackendLabel();
+        double tps = LiteRtEngineBridge.getLastTokensPerSec();
+        String speedTag = tps > 0.1 ? String.format(Locale.US, " · %.1f tok/s", tps) : "";
+        String info = getLiteRtShortName()
+                + (usedVision ? " · Vision" : "")
+                + (usedThinking ? " · Think" : "")
+                + speedTag
+                + (backend.isEmpty() ? "" : " · " + backend);
+        if (callback != null) {
+            callback.onResult(true, cleaned, info, elapsed);
+        }
+    }
+
+    private static void recycleBitmaps(List<Bitmap> list) {
+        if (list == null) return;
+        for (Bitmap b : list) {
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
+        }
+        list.clear();
     }
 
     private static Bitmap prepareBitmapForAi(Bitmap src, int maxDim) {
@@ -746,6 +1173,7 @@ public class GeminiRewriteEngine {
     }
 
     public void shutdown() {
+        cancelCurrent();
         executor.shutdown();
     }
 }

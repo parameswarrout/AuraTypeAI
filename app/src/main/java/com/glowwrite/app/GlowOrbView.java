@@ -6,6 +6,7 @@ import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
@@ -59,62 +60,66 @@ public class GlowOrbView extends View {
             + "    float fresnelRim = pow(max(0.0001, 1.0 - z), 6.2);\n"
             + "\n"
             + "    // Base dark glass volume according to selected shell\n"
-            + "    float3 base = float3(0.006, 0.007, 0.010);\n"
+            + "    float3 base = float3(0.004, 0.005, 0.008);\n"
             + "    if (uShell > 1.5) {\n"
             + "        base = mix(float3(0.06, 0.10, 0.18), float3(0.16, 0.24, 0.38), clamp(p.y * 0.5 + 0.5, 0.0, 1.0));\n"
             + "    } else if (uShell > 0.5) {\n"
             + "        base = mix(float3(0.03, 0.05, 0.10), float3(0.09, 0.15, 0.25), clamp(p.y * 0.5 + 0.5, 0.0, 1.0));\n"
             + "    }\n"
             + "\n"
-            + "    // Subtle graphite-silver 3D spherical glass bevel\n"
+            + "    // Subtle graphite-silver 3D spherical glass bevel + faint depth ring\n"
             + "    float lowerRimBoost = smoothstep(-0.25, 0.90, p.y);\n"
-            + "    float3 glassSpec = float3(0.74, 0.78, 0.86) * fresnel * (0.16 + 0.20 * lowerRimBoost);\n"
-            + "    glassSpec += float3(0.90, 0.94, 1.00) * fresnelRim * 0.22;\n"
+            + "    float3 glassSpec = float3(0.76, 0.80, 0.88) * fresnel * (0.17 + 0.22 * lowerRimBoost);\n"
+            + "    glassSpec += float3(0.92, 0.95, 1.00) * fresnelRim * 0.24;\n"
+            + "    float depthRing = exp(-pow((d - 0.91) / 0.045, 2.0)) * 0.035;\n"
+            + "    glassSpec += float3(0.65, 0.72, 0.86) * depthRing;\n"
             + "    // Soft upper glass dome reflection arc\n"
             + "    float2 hiPos = p - float2(-0.18, -0.58);\n"
-            + "    float topDomeGlow = exp(-(dot(hiPos, hiPos)) / 0.22) * smoothstep(0.0, -0.6, p.y) * 0.045;\n"
+            + "    float topDomeGlow = exp(-(dot(hiPos, hiPos)) / 0.22) * smoothstep(0.0, -0.6, p.y) * 0.048;\n"
             + "    glassSpec += float3(1.0) * topDomeGlow;\n"
             + "\n"
             + "    float3 light = float3(0.0);\n"
             + "\n"
             + "    if (uPattern < 0.5) {\n"
-            + "        // PATTERN 0: Vision Eclipse (Apple visionOS Siri Horizon Light)\n"
-            + "        float shift = 0.12 * sin(uPhase) * uAmp;\n"
-            + "        float tilt = -0.055 + 0.045 * cos(uPhase * 2.0) * uAmp;\n"
-            + "        float swell = 0.052 + (0.028 + 0.030 * uThinking) * (0.5 + 0.5 * sin(uPhase * 2.0)) * uAmp;\n"
+            + "        // PATTERN 0: Exact Animated App Icon Eclipse (Tilted sculpted horizon + glass-wall caustics)\n"
+            + "        float shift = 0.13 * sin(uPhase) * uAmp;\n"
+            + "        float tilt = -0.145 + 0.048 * cos(uPhase * 2.0) * uAmp;\n"
+            + "        float swell = 0.058 + (0.032 + 0.036 * uThinking) * (0.5 + 0.5 * sin(uPhase * 2.0)) * uAmp;\n"
             + "        float dx = p.x - shift;\n"
-            + "        float bell = exp(-(dx * dx) / 0.17);\n"
-            + "        float ripple = (0.014 + 0.018 * uThinking) * uAmp * sin(p.x * 5.0 - uPhase * 2.0) * exp(-(p.x * p.x) / 0.42);\n"
-            + "        float yCurve = 0.065 - swell * bell + p.x * tilt + ripple;\n"
+            + "        float bell = exp(-(dx * dx) / 0.19);\n"
+            + "        float ripple = (0.012 + 0.022 * uThinking) * uAmp * sin(p.x * 5.2 - uPhase * 2.0) * exp(-(p.x * p.x) / 0.45);\n"
+            + "        float yCurve = 0.055 - swell * bell + p.x * tilt + ripple;\n"
             + "        float dy = p.y - yCurve;\n"
             + "\n"
-            + "        // Compact tapered filament length across center\n"
-            + "        float cxSpan = p.x - shift * 0.45;\n"
-            + "        float span = exp(-(cxSpan * cxSpan) / 0.20);\n"
-            + "        float coreSig = 0.014 + 0.014 * span;\n"
+            + "        // Sculpted lens taper across center\n"
+            + "        float cxSpan = p.x - shift * 0.42;\n"
+            + "        float span = exp(-(cxSpan * cxSpan) / 0.21);\n"
+            + "        float coreSig = 0.013 + 0.015 * span;\n"
             + "        float whiteCore = span * exp(-(dy * dy) / (coreSig * coreSig));\n"
             + "\n"
-            + "        // Chromatic vertical dispersion: cool ice-blue upper edge vs warm amber lower bloom\n"
-            + "        float upD = max(0.0, -dy + 0.005);\n"
-            + "        float coolHalo = span * (exp(-(upD * upD) / 0.0020) * 1.00 + exp(-(upD * upD) / 0.018) * 0.24);\n"
+            + "        // Chromatic vertical dispersion: sapphire blue upper edge + smoky mist vs molten amber lower bloom\n"
+            + "        float upD = max(0.0, -dy + 0.004);\n"
+            + "        float coolHalo = span * (exp(-(upD * upD) / 0.0019) * 1.12 + exp(-(upD * upD) / 0.024) * 0.30);\n"
+            + "        float coolMist = (0.20 + 0.80 * span) * exp(-(upD * upD) / 0.085) * 0.14 * smoothstep(-0.04, 0.28, -dy);\n"
             + "\n"
-            + "        float dnD = max(0.0, dy + 0.005);\n"
-            + "        float warmRim = span * exp(-(dnD * dnD) / 0.0023) * 1.05;\n"
-            + "        float warmMist = (0.25 + 0.75 * span) * exp(-(dnD * dnD) / 0.065) * 0.34 * smoothstep(-0.08, 0.22, dy);\n"
+            + "        float dnD = max(0.0, dy + 0.004);\n"
+            + "        float warmRim = span * exp(-(dnD * dnD) / 0.0022) * 1.15;\n"
+            + "        float warmMist = (0.28 + 0.72 * span) * exp(-(dnD * dnD) / 0.072) * 0.40 * smoothstep(-0.06, 0.24, dy);\n"
             + "\n"
-            + "        // Curved inner-edge glass refraction flares at 9 o'clock and 3 o'clock\n"
-            + "        float rimWall = smoothstep(0.68, 0.945, d) * smoothstep(1.01, 0.93, d);\n"
-            + "        float sideWeight = smoothstep(0.35, 0.86, abs(p.x));\n"
-            + "        float yEdge = 0.02 + p.x * tilt * 1.15 + 0.035 * sin(uPhase + p.x * 2.2) * uAmp;\n"
+            + "        // Authentic 9 o'clock and 3 o'clock glass-wall caustic arcs aligned to the tilted horizon\n"
+            + "        float rimWall = smoothstep(0.74, 0.965, d) * smoothstep(1.012, 0.945, d);\n"
+            + "        float sideWeight = smoothstep(0.45, 0.88, abs(p.x));\n"
+            + "        float edgeReact = 0.85 + 0.28 * sign(p.x) * sin(uPhase) * uAmp;\n"
+            + "        float yEdge = 0.065 + p.x * tilt * 1.10 + 0.035 * sin(uPhase + p.x * 2.4) * uAmp;\n"
             + "        float dyRim = p.y - yEdge;\n"
-            + "        float eWhite = rimWall * sideWeight * exp(-(dyRim * dyRim) / 0.0038) * 0.62;\n"
-            + "        float eCool = rimWall * sideWeight * exp(-(max(0.0, -dyRim + 0.008) * max(0.0, -dyRim + 0.008)) / 0.014) * 0.82;\n"
-            + "        float eWarm = rimWall * sideWeight * exp(-(max(0.0, dyRim + 0.008) * max(0.0, dyRim + 0.008)) / 0.024) * 0.85;\n"
-            + "        float eWarmTrail = rimWall * sideWeight * exp(-(max(0.0, dyRim) * max(0.0, dyRim)) / 0.14) * 0.18;\n"
+            + "        float eWhite = rimWall * sideWeight * edgeReact * exp(-(dyRim * dyRim) / 0.0032) * 0.72;\n"
+            + "        float eCool = rimWall * sideWeight * edgeReact * exp(-(max(0.0, -dyRim + 0.006) * max(0.0, -dyRim + 0.006)) / 0.015) * 0.95;\n"
+            + "        float eWarm = rimWall * sideWeight * edgeReact * exp(-(max(0.0, dyRim + 0.006) * max(0.0, dyRim + 0.006)) / 0.026) * 0.98;\n"
+            + "        float eWarmTrail = rimWall * sideWeight * edgeReact * exp(-(max(0.0, dyRim) * max(0.0, dyRim)) / 0.16) * 0.24;\n"
             + "\n"
-            + "        light += uPrimary * (coolHalo * 1.10 + eCool * 0.95);\n"
-            + "        light += uSecondary * (warmRim * 1.10 + warmMist + eWarm * 0.95 + eWarmTrail);\n"
-            + "        light += float3(1.0, 0.99, 0.96) * (whiteCore * 1.45 + eWhite);\n"
+            + "        light += uPrimary * (coolHalo * 1.12 + coolMist + eCool * 1.00);\n"
+            + "        light += uSecondary * (warmRim * 1.14 + warmMist + eWarm * 1.02 + eWarmTrail);\n"
+            + "        light += float3(1.0, 0.99, 0.96) * (whiteCore * 1.50 + eWhite);\n"
             + "    } else if (uPattern < 1.5) {\n"
             + "        // PATTERN 1: Breathing Core\n"
             + "        float pulse = 0.5 + 0.5 * sin(uPhase);\n"
@@ -140,7 +145,7 @@ public class GlowOrbView extends View {
             + "        light += uPrimary * (g1 * 0.95 + g2 * 0.45);\n"
             + "        light += uSecondary * (g2 * 0.85 + exp(-(dy1 * dy1) / 0.032) * 0.30);\n"
             + "        light += float3(1.0) * (c1 * 1.30 + exp(-(dy2 * dy2) / 0.0011) * 0.65);\n"
-            + "    } else {\n"
+            + "    } else if (uPattern < 3.5) {\n"
             + "        // PATTERN 3: 3D Orbital Plasma Ring\n"
             + "        float ang = -0.38 + 0.28 * sin(uPhase) * uAmp;\n"
             + "        float ca = cos(ang);\n"
@@ -156,10 +161,76 @@ public class GlowOrbView extends View {
             + "        float mixT = clamp(rp.x * 0.6 + 0.5, 0.0, 1.0);\n"
             + "        light += mix(uPrimary, uSecondary, mixT) * (ringHalo * 1.05 + spark * 0.85);\n"
             + "        light += float3(1.0) * (ringCore * 1.25 + spark * 1.10);\n"
+            + "    } else {\n"
+            + "        // PATTERN 4: Exact Animated Siri Prism (Interwoven silk waves + white intersection heart + prismatic rim caustics)\n"
+            + "        float a = (0.85 + 0.35 * uThinking) * uAmp;\n"
+            + "        float envWide = exp(-(p.x * p.x) / 0.66) * smoothstep(1.01, 0.68, abs(p.x));\n"
+            + "\n"
+            + "        // Ribbon 1: Royal Blue -> Electric Sky top arch silk sheet\n"
+            + "        float r1dx = (p.x - 0.06 * sin(uPhase)) / 0.48;\n"
+            + "        float y1 = -0.02 - (0.145 + 0.045 * sin(uPhase)) * a * exp(-(r1dx * r1dx)) + 0.035 * a * sin(p.x * 4.2 - uPhase * 2.0);\n"
+            + "        float span1 = exp(-(r1dx * r1dx) / 1.15) * envWide;\n"
+            + "        float dy1 = p.y - y1;\n"
+            + "        float sheet1 = smoothstep(y1 - 0.028, y1 + 0.025, p.y) * smoothstep(0.11, -0.02, p.y) * span1 * 0.72;\n"
+            + "        float ridge1 = exp(-(dy1 * dy1) / 0.0020) * span1 * 0.95;\n"
+            + "        float r1 = clamp(sheet1 + ridge1 * 0.65, 0.0, 1.3);\n"
+            + "        light += mix(float3(0.12, 0.42, 1.0), uPrimary, 0.45) * (sheet1 * 0.85 + ridge1 * 1.05);\n"
+            + "\n"
+            + "        // Ribbon 2: Vivid Violet / Magenta-Pink left-to-center crossing wave\n"
+            + "        float r2dx = (p.x + 0.26 - 0.14 * cos(uPhase)) / 0.42;\n"
+            + "        float y2 = 0.015 + 0.095 * a * sin(p.x * 2.8 + uPhase) - 0.075 * a * exp(-(r2dx * r2dx));\n"
+            + "        float span2 = exp(-pow((p.x + 0.22 - 0.08 * cos(uPhase)) / 0.56, 2.0)) * envWide;\n"
+            + "        float dy2 = p.y - y2;\n"
+            + "        float r2 = (exp(-(dy2 * dy2) / 0.0028) * 0.95 + exp(-(dy2 * dy2) / 0.014) * 0.45) * span2;\n"
+            + "        float3 cViolet = mix(float3(0.68, 0.20, 1.0), float3(0.95, 0.38, 0.88), smoothstep(-0.55, 0.08, p.x));\n"
+            + "        light += cViolet * (r2 * 1.05);\n"
+            + "\n"
+            + "        // Ribbon 3: Electric Cyan / Aqua center-right crossing wave\n"
+            + "        float r3dx = (p.x - 0.18 + 0.12 * sin(uPhase)) / 0.38;\n"
+            + "        float y3 = 0.010 - 0.085 * a * sin(p.x * 3.1 - uPhase * 2.0 + 1.1) * exp(-(p.x * p.x) / 0.55) - 0.035 * a * exp(-(r3dx * r3dx));\n"
+            + "        float span3 = exp(-pow((p.x - 0.16 + 0.06 * sin(uPhase)) / 0.52, 2.0)) * envWide;\n"
+            + "        float dy3 = p.y - y3;\n"
+            + "        float r3 = (exp(-(dy3 * dy3) / 0.0024) * 1.00 + exp(-(dy3 * dy3) / 0.013) * 0.44) * span3;\n"
+            + "        light += float3(0.05, 0.88, 1.0) * (r3 * 0.98);\n"
+            + "\n"
+            + "        // Ribbon 4: Molten Orange / Golden Yellow lower-right sweeping wave\n"
+            + "        float r4dx = (p.x - 0.16 * cos(uPhase * 2.0)) / 0.45;\n"
+            + "        float y4 = 0.075 + 0.055 * a * cos(p.x * 2.6 - uPhase + 0.7) * exp(-(p.x * p.x) / 0.62) + 0.045 * a * exp(-(r4dx * r4dx));\n"
+            + "        float span4 = exp(-pow((p.x - 0.18) / 0.58, 2.0)) * envWide;\n"
+            + "        float dy4 = p.y - y4;\n"
+            + "        float r4 = (exp(-(dy4 * dy4) / 0.0026) * 1.02 + exp(-(dy4 * dy4) / 0.018) * 0.50) * span4;\n"
+            + "        float3 cFire = mix(float3(1.0, 0.84, 0.22), mix(float3(1.0, 0.38, 0.04), uSecondary, 0.45), smoothstep(-0.08, 0.48, p.x));\n"
+            + "        light += cFire * (r4 * 1.05);\n"
+            + "\n"
+            + "        // Ribbon 5: Lower-left soft pearl-white / mint-gold counter-wave\n"
+            + "        float r5dx = (p.x + 0.15) / 0.46;\n"
+            + "        float y5 = 0.060 + 0.050 * a * sin(p.x * 3.4 + uPhase * 2.0 + 2.1) * exp(-(r5dx * r5dx));\n"
+            + "        float span5 = exp(-pow((p.x + 0.14) / 0.56, 2.0)) * envWide;\n"
+            + "        float dy5 = p.y - y5;\n"
+            + "        float r5 = (exp(-(dy5 * dy5) / 0.0022) * 0.82 + exp(-(dy5 * dy5) / 0.012) * 0.34) * span5;\n"
+            + "        light += float3(0.88, 0.96, 1.0) * (r5 * 0.72);\n"
+            + "\n"
+            + "        // Additive white-hot intersection heart\n"
+            + "        float overlap = max(0.0, (r1 + r2 + r3 + r4 + r5) - 0.95);\n"
+            + "        float2 hc = p - float2(-0.03 * sin(uPhase), 0.045);\n"
+            + "        float centerCore = exp(-(hc.x * hc.x) / 0.09 - (hc.y * hc.y) / 0.0065) * 0.82;\n"
+            + "        light += float3(1.0, 0.99, 0.97) * (overlap * 0.92 + centerCore);\n"
+            + "\n"
+            + "        // Prismatic glass-wall rim caustics (9 o'clock violet-pearl, 3 o'clock cyan-orange)\n"
+            + "        float sRimWall = smoothstep(0.75, 0.965, d) * smoothstep(1.012, 0.945, d);\n"
+            + "        float sSideW = smoothstep(0.42, 0.88, abs(p.x));\n"
+            + "        float sEdgeY = 0.03 + 0.035 * sin(uPhase + p.x * 2.2) * uAmp;\n"
+            + "        float sDyR = p.y - sEdgeY;\n"
+            + "        float leftMask = smoothstep(0.05, -0.35, p.x);\n"
+            + "        float rightMask = smoothstep(-0.05, 0.35, p.x);\n"
+            + "        float upArc = exp(-(max(0.0, -sDyR + 0.005) * max(0.0, -sDyR + 0.005)) / 0.022);\n"
+            + "        float dnArc = exp(-(max(0.0, sDyR + 0.005) * max(0.0, sDyR + 0.005)) / 0.055);\n"
+            + "        light += leftMask * sRimWall * sSideW * (float3(0.58, 0.30, 1.0) * upArc * 0.92 + float3(0.92, 0.94, 0.86) * dnArc * 0.68);\n"
+            + "        light += rightMask * sRimWall * sSideW * (float3(0.20, 0.78, 1.0) * upArc * 0.90 + float3(1.0, 0.42, 0.14) * dnArc * 0.88);\n"
             + "    }\n"
             + "\n"
             + "    float3 col = base + glassSpec + (light * uGlow);\n"
-            + "    col = col / (float3(1.0) + col * 0.22);\n"
+            + "    col = col / (float3(1.0) + col * 0.28);\n"
             + "    col = clamp(col, 0.0, 1.0);\n"
             + "    return half4(col * sphereAlpha, sphereAlpha);\n"
             + "}\n";
@@ -186,11 +257,18 @@ public class GlowOrbView extends View {
     private final Path ridgePath = new Path();
     private final Path secondWaveFillPath = new Path();
     private final Path secondWaveLinePath = new Path();
+    private final Matrix glowMatrix = new Matrix();
+    private RadialGradient auroraGlowShader;
+    private RadialGradient eclipseCoolShader;
+    private RadialGradient eclipseWarmShader;
 
     private OrbConfig config;
     private ValueAnimator animator;
     private float phase = 0f;
     private boolean thinking = false;
+    private boolean animationEnabled = true;
+    private boolean attachedToWin = false;
+    private boolean windowVisible = true;
     private int cachedW = 0;
     private int cachedH = 0;
 
@@ -273,6 +351,33 @@ public class GlowOrbView extends View {
         return thinking;
     }
 
+    public void setAnimationEnabled(boolean enabled) {
+        this.animationEnabled = enabled;
+        syncAnimatorState();
+        invalidate();
+    }
+
+    public void setStaticPhase(float rad) {
+        this.phase = rad;
+        invalidate();
+    }
+
+    private void syncAnimatorState() {
+        if (animator == null) return;
+        boolean shouldRun = animationEnabled && attachedToWin && windowVisible && isShown();
+        if (shouldRun) {
+            if (!animator.isStarted()) {
+                animator.start();
+            } else if (animator.isPaused()) {
+                animator.resume();
+            }
+        } else {
+            if (animator.isRunning()) {
+                animator.pause();
+            }
+        }
+    }
+
     private void updateAnimatorDuration() {
         if (animator == null) return;
         float speed = config != null ? Math.max(0.35f, config.speedFactor) : 1.0f;
@@ -283,17 +388,31 @@ public class GlowOrbView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (animator != null && !animator.isStarted()) {
-            animator.start();
-        }
+        attachedToWin = true;
+        windowVisible = getWindowVisibility() == VISIBLE;
+        syncAnimatorState();
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        attachedToWin = false;
         if (animator != null) {
             animator.cancel();
         }
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowVisible = (visibility == VISIBLE);
+        syncAnimatorState();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        syncAnimatorState();
     }
 
     @Override
@@ -417,6 +536,20 @@ public class GlowOrbView extends View {
 
             motePaint.setColor(Color.parseColor("#CCFFFFFF"));
             motePaint.setMaskFilter(new BlurMaskFilter(Math.max(1.2f, r * 0.04f), BlurMaskFilter.Blur.NORMAL));
+
+            auroraGlowShader = new RadialGradient(
+                    0f, 0f, 1f,
+                    new int[]{
+                            Color.parseColor("#FAFFFFFF"),
+                            Color.parseColor("#E8FDBA74"),
+                            Color.parseColor("#C2EA580C"),
+                            Color.parseColor("#339A3412"),
+                            Color.TRANSPARENT
+                    },
+                    new float[]{0f, 0.24f, 0.50f, 0.76f, 1f},
+                    Shader.TileMode.CLAMP
+            );
+            waveUpperGlowPaint.setShader(auroraGlowShader);
             return;
         }
 
@@ -511,6 +644,33 @@ public class GlowOrbView extends View {
 
         motePaint.setColor(Color.parseColor("#CCFFFFFF"));
         motePaint.setMaskFilter(new BlurMaskFilter(Math.max(1.2f, r * 0.04f), BlurMaskFilter.Blur.NORMAL));
+
+        int warmMid = OrbConfig.mixColor(sCol, Color.parseColor("#EA580C"), 0.45f);
+        int warmDeep = OrbConfig.mixColor(sCol, Color.parseColor("#9A3412"), 0.65f);
+        auroraGlowShader = new RadialGradient(
+                0f, 0f, 1f,
+                new int[]{
+                        Color.parseColor("#FAFFFFFF"),
+                        OrbConfig.withAlpha(sCol, alphaScaled(232, glow)),
+                        OrbConfig.withAlpha(warmMid, alphaScaled(194, glow)),
+                        OrbConfig.withAlpha(warmDeep, alphaScaled(51, glow)),
+                        Color.TRANSPARENT
+                },
+                new float[]{0f, 0.24f, 0.50f, 0.76f, 1f},
+                Shader.TileMode.CLAMP
+        );
+        eclipseCoolShader = new RadialGradient(
+                0f, 0f, 1f,
+                new int[]{OrbConfig.withAlpha(pCol, alphaScaled(175, glow)), Color.TRANSPARENT},
+                new float[]{0f, 1f},
+                Shader.TileMode.CLAMP
+        );
+        eclipseWarmShader = new RadialGradient(
+                0f, 0f, 1f,
+                new int[]{OrbConfig.withAlpha(sCol, alphaScaled(180, glow)), Color.TRANSPARENT},
+                new float[]{0f, 1f},
+                Shader.TileMode.CLAMP
+        );
     }
 
     private int alphaScaled(int baseAlpha, float glow) {
@@ -546,7 +706,8 @@ public class GlowOrbView extends View {
         canvas.clipPath(clipCirclePath);
         canvas.drawRect(cx - r, cy - r, cx + r, cy + r, glassBasePaint);
 
-        if (OrbConfig.PATTERN_HORIZON.equals(config.wavePattern)) {
+        if (OrbConfig.PATTERN_HORIZON.equals(config.wavePattern)
+                || OrbConfig.PATTERN_SIRI.equals(config.wavePattern)) {
             drawCanvasEclipseFallback(canvas, cx, cy, r);
         } else {
             drawAuroraWaves(canvas, cx, cy, r);
@@ -565,6 +726,7 @@ public class GlowOrbView extends View {
         if (OrbConfig.PATTERN_BREATHE.equals(config.wavePattern)) patternIdx = 1f;
         else if (OrbConfig.PATTERN_RIPPLE.equals(config.wavePattern)) patternIdx = 2f;
         else if (OrbConfig.PATTERN_ORBIT.equals(config.wavePattern)) patternIdx = 3f;
+        else if (OrbConfig.PATTERN_SIRI.equals(config.wavePattern)) patternIdx = 4f;
 
         float shellIdx = 0f;
         if (OrbConfig.SHELL_CRYSTAL.equals(config.shellMode)) shellIdx = 1f;
@@ -610,19 +772,27 @@ public class GlowOrbView extends View {
             else ridgePath.lineTo(x, y);
         }
 
-        // Cool upper glow
-        horizonSecondaryGlowPaint.setShader(new RadialGradient(
-                centerX, baseY - r * 0.08f, r * 0.46f,
-                new int[]{OrbConfig.withAlpha(pCol, alphaScaled(175, glow)), Color.TRANSPARENT},
-                new float[]{0f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawCircle(centerX, baseY - r * 0.08f, r * 0.46f, horizonSecondaryGlowPaint);
+        // Cool upper glow (zero-alloc via local matrix)
+        if (eclipseCoolShader != null) {
+            float coolR = r * 0.46f;
+            glowMatrix.reset();
+            glowMatrix.setScale(coolR, coolR);
+            glowMatrix.postTranslate(centerX, baseY - r * 0.08f);
+            eclipseCoolShader.setLocalMatrix(glowMatrix);
+            horizonSecondaryGlowPaint.setShader(eclipseCoolShader);
+            canvas.drawCircle(centerX, baseY - r * 0.08f, coolR, horizonSecondaryGlowPaint);
+        }
 
-        // Warm lower mist
-        waveUpperGlowPaint.setShader(new RadialGradient(
-                centerX, baseY + r * 0.09f, r * 0.54f,
-                new int[]{OrbConfig.withAlpha(sCol, alphaScaled(180, glow)), Color.TRANSPARENT},
-                new float[]{0f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawCircle(centerX, baseY + r * 0.09f, r * 0.54f, waveUpperGlowPaint);
+        // Warm lower mist (zero-alloc via local matrix)
+        if (eclipseWarmShader != null) {
+            float warmR = r * 0.54f;
+            glowMatrix.reset();
+            glowMatrix.setScale(warmR, warmR);
+            glowMatrix.postTranslate(centerX, baseY + r * 0.09f);
+            eclipseWarmShader.setLocalMatrix(glowMatrix);
+            waveUpperGlowPaint.setShader(eclipseWarmShader);
+            canvas.drawCircle(centerX, baseY + r * 0.09f, warmR, waveUpperGlowPaint);
+        }
 
         canvas.drawPath(ridgePath, waveRidgeBloomPaint);
         canvas.drawPath(ridgePath, waveRidgeCorePaint);
@@ -689,38 +859,15 @@ public class GlowOrbView extends View {
         secondWaveFillPath.close();
 
         float crestPeakY = baseY - amp1;
-        float glowRadius = r * (thinking ? 0.84f : 0.72f + 0.08f * (float) Math.sin(phase));
-        if (defaultAmber) {
-            waveUpperGlowPaint.setShader(new RadialGradient(
-                    peakX, crestPeakY + r * 0.02f, glowRadius,
-                    new int[]{
-                            Color.parseColor("#FAFFFFFF"),
-                            Color.parseColor("#E8FDBA74"),
-                            Color.parseColor("#C2EA580C"),
-                            Color.parseColor("#339A3412"),
-                            Color.TRANSPARENT
-                    },
-                    new float[]{0f, 0.24f, 0.50f, 0.76f, 1f},
-                    Shader.TileMode.CLAMP
-            ));
-        } else {
-            int sCol = config.secondaryColor;
-            int warmMid = OrbConfig.mixColor(sCol, Color.parseColor("#EA580C"), 0.45f);
-            int warmDeep = OrbConfig.mixColor(sCol, Color.parseColor("#9A3412"), 0.65f);
-            waveUpperGlowPaint.setShader(new RadialGradient(
-                    peakX, crestPeakY + r * 0.02f, glowRadius,
-                    new int[]{
-                            Color.parseColor("#FAFFFFFF"),
-                            OrbConfig.withAlpha(sCol, alphaScaled(232, glow)),
-                            OrbConfig.withAlpha(warmMid, alphaScaled(194, glow)),
-                            OrbConfig.withAlpha(warmDeep, alphaScaled(51, glow)),
-                            Color.TRANSPARENT
-                    },
-                    new float[]{0f, 0.24f, 0.50f, 0.76f, 1f},
-                    Shader.TileMode.CLAMP
-            ));
+        float glowRadius = Math.max(1f, r * (thinking ? 0.84f : 0.72f + 0.08f * (float) Math.sin(phase)));
+        if (auroraGlowShader != null) {
+            glowMatrix.reset();
+            glowMatrix.setScale(glowRadius, glowRadius);
+            glowMatrix.postTranslate(peakX, crestPeakY + r * 0.02f);
+            auroraGlowShader.setLocalMatrix(glowMatrix);
+            waveUpperGlowPaint.setShader(auroraGlowShader);
+            canvas.drawCircle(peakX, crestPeakY, glowRadius, waveUpperGlowPaint);
         }
-        canvas.drawCircle(peakX, crestPeakY, glowRadius, waveUpperGlowPaint);
 
         canvas.drawPath(secondWaveFillPath, secondRibbonFillPaint);
         canvas.drawPath(secondWaveLinePath, secondRibbonLinePaint);
