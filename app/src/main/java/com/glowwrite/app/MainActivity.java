@@ -4,10 +4,17 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -17,6 +24,7 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -26,28 +34,43 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import com.google.mlkit.genai.common.FeatureStatus;
 
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
  * Flagship Spatial Glass Studio for AuraType AI.
- * Combines 100% offline Gemini Nano chat, Hinglish/grammar transforms, Accessibility Orb controls,
- * and the real-time Orb Appearance Designer inside a cohesive dark frosted-glass interface.
+ * Combines 100% offline Gemini Nano (default) + switchable Gemma 4 / LiteRT-LM chat,
+ * Image & PDF multimodal understanding, Hinglish/grammar transforms, and the Orb Designer.
  */
 public class MainActivity extends AppCompatActivity {
 
     private static final String ACTIVITY_CHAT = "CHAT";
+    private static final int REQ_PICK_LITERT = 3001;
+    private static final int REQ_PICK_ATTACHMENT = 3002;
 
     private GeminiRewriteEngine rewriteEngine;
     private GlowOrbView heroOrb;
     private GlowOrbView emptyStageOrb;
+    private TextView subTv;
+    private TextView capTv;
     private TextView orbStatusPill;
     private TextView nanoStatusPill;
     private LinearLayout setupDrawerCard;
     private TextView setupHintText;
     private Button prepareNanoBtn;
+    private Button modelNanoBtn;
+    private Button modelLiteRtBtn;
+    private LinearLayout liteRtBox;
+    private TextView liteRtInfoTv;
+    private Button importLiteRtBtn;
+    private Button loadLiteRtBtn;
+    private Button unloadLiteRtBtn;
+    private Button gpuToggleBtn;
+    private Button clearLiteRtBtn;
 
     private Button tabChatBtn;
     private Button tabOrbBtn;
@@ -58,6 +81,10 @@ public class MainActivity extends AppCompatActivity {
     private LinearLayout chatContainer;
     private LinearLayout starterCardsBox;
     private LinearLayout composerWrap;
+    private LinearLayout attachmentChipBar;
+    private ImageView attachmentThumb;
+    private TextView attachmentLabelTv;
+    private Button attachBtn;
     private EditText promptInput;
     private Button sendBtn;
     private OrbStudioView orbStudioView;
@@ -65,6 +92,8 @@ public class MainActivity extends AppCompatActivity {
     private final Map<String, Button> activityButtons = new LinkedHashMap<>();
     private final List<String> recentTurns = new ArrayList<>();
     private String selectedActivity = ACTIVITY_CHAT;
+    private Bitmap attachedBitmap = null;
+    private String attachedLabel = "";
     private boolean isGenerating = false;
     private boolean studioOpen = false;
     private boolean lastOrbConnected = false;
@@ -91,6 +120,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        clearAttachment();
         if (rewriteEngine != null) {
             rewriteEngine.shutdown();
         }
@@ -124,7 +154,7 @@ public class MainActivity extends AppCompatActivity {
         titleTv.setTypeface(GlassUi.FONT_MEDIUM);
         titleTv.setLetterSpacing(-0.02f);
 
-        TextView subTv = new TextView(this);
+        subTv = new TextView(this);
         subTv.setText("On-Device Gemini Nano · Offline");
         subTv.setTextColor(GlassUi.TEXT_MUTED);
         subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -183,7 +213,7 @@ public class MainActivity extends AppCompatActivity {
         orbStatusPill.setOnClickListener(v -> toggleSetupDrawer());
 
         nanoStatusPill = makeStatusPill("Gemini Nano: Checking");
-        nanoStatusPill.setOnClickListener(v -> refreshStatuses());
+        nanoStatusPill.setOnClickListener(v -> toggleSetupDrawer());
 
         LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         p1.rightMargin = dp(6);
@@ -233,6 +263,92 @@ public class MainActivity extends AppCompatActivity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         dbLp.topMargin = dp(10);
         setupDrawerCard.addView(drawerBtns, dbLp);
+
+        // AI Model Switcher inside Setup Drawer (Default: Gemini Nano 2B, Optional: Gemma 4 .litertlm)
+        TextView modelHeader = new TextView(this);
+        modelHeader.setText("AI ENGINE (DEFAULT: GEMINI NANO)");
+        modelHeader.setTextColor(GlassUi.TEXT_MUTED);
+        modelHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        modelHeader.setTypeface(GlassUi.FONT_MEDIUM);
+        modelHeader.setLetterSpacing(0.08f);
+        LinearLayout.LayoutParams mhLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mhLp.topMargin = dp(12);
+        setupDrawerCard.addView(modelHeader, mhLp);
+
+        LinearLayout modelRail = new LinearLayout(this);
+        modelRail.setOrientation(LinearLayout.HORIZONTAL);
+        modelRail.setPadding(dp(3), dp(3), dp(3), dp(3));
+        modelRail.setBackground(GlassUi.glassWell(this, 99));
+
+        modelNanoBtn = GlassUi.makeGlassButton(this, "Gemini Nano (Default)", 11, false);
+        modelNanoBtn.setOnClickListener(v -> switchActiveEngine(GeminiRewriteEngine.ENGINE_AICORE));
+        modelLiteRtBtn = GlassUi.makeGlassButton(this, "Gemma 4 (.litertlm)", 11, false);
+        modelLiteRtBtn.setOnClickListener(v -> switchActiveEngine(GeminiRewriteEngine.ENGINE_LITERT));
+
+        modelRail.addView(modelNanoBtn, new LinearLayout.LayoutParams(0, dp(32), 1f));
+        modelRail.addView(modelLiteRtBtn, new LinearLayout.LayoutParams(0, dp(32), 1f));
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mrLp.topMargin = dp(6);
+        setupDrawerCard.addView(modelRail, mrLp);
+
+        liteRtBox = new LinearLayout(this);
+        liteRtBox.setOrientation(LinearLayout.VERTICAL);
+        liteRtBox.setPadding(dp(11), dp(10), dp(11), dp(10));
+        liteRtBox.setBackground(GlassUi.glassWell(this, 14));
+
+        liteRtInfoTv = new TextView(this);
+        liteRtInfoTv.setTextColor(GlassUi.TEXT_SECONDARY);
+        liteRtInfoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        liteRtInfoTv.setLineSpacing(0f, 1.25f);
+        liteRtBox.addView(liteRtInfoTv);
+
+        LinearLayout liteRtRow1 = new LinearLayout(this);
+        liteRtRow1.setOrientation(LinearLayout.HORIZONTAL);
+        importLiteRtBtn = GlassUi.makeGlassButton(this, "Import .litertlm", 11, true);
+        importLiteRtBtn.setOnClickListener(v -> pickLiteRtModelFile());
+        loadLiteRtBtn = GlassUi.makeGlassButton(this, "Load RAM", 11, false);
+        loadLiteRtBtn.setOnClickListener(v -> loadLiteRtToRam());
+        unloadLiteRtBtn = GlassUi.makeGlassButton(this, "Unload", 11, false);
+        unloadLiteRtBtn.setOnClickListener(v -> unloadLiteRtFromRam());
+
+        LinearLayout.LayoutParams lr1 = new LinearLayout.LayoutParams(0, dp(32), 1.3f);
+        LinearLayout.LayoutParams lr2 = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        lr2.leftMargin = dp(6);
+        LinearLayout.LayoutParams lr3 = new LinearLayout.LayoutParams(0, dp(32), 0.9f);
+        lr3.leftMargin = dp(6);
+        liteRtRow1.addView(importLiteRtBtn, lr1);
+        liteRtRow1.addView(loadLiteRtBtn, lr2);
+        liteRtRow1.addView(unloadLiteRtBtn, lr3);
+
+        LinearLayout.LayoutParams lr1Lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lr1Lp.topMargin = dp(8);
+        liteRtBox.addView(liteRtRow1, lr1Lp);
+
+        LinearLayout liteRtRow2 = new LinearLayout(this);
+        liteRtRow2.setOrientation(LinearLayout.HORIZONTAL);
+        gpuToggleBtn = GlassUi.makeGlassButton(this, "GPU: ON", 10, false);
+        gpuToggleBtn.setOnClickListener(v -> toggleLiteRtGpu());
+        clearLiteRtBtn = GlassUi.makeGlassButton(this, "Clear Model", 10, false);
+        clearLiteRtBtn.setOnClickListener(v -> clearLiteRtModel());
+
+        LinearLayout.LayoutParams lr2a = new LinearLayout.LayoutParams(0, dp(29), 1f);
+        LinearLayout.LayoutParams lr2b = new LinearLayout.LayoutParams(0, dp(29), 1f);
+        lr2b.leftMargin = dp(6);
+        liteRtRow2.addView(gpuToggleBtn, lr2a);
+        liteRtRow2.addView(clearLiteRtBtn, lr2b);
+
+        LinearLayout.LayoutParams lr2Lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lr2Lp.topMargin = dp(6);
+        liteRtBox.addView(liteRtRow2, lr2Lp);
+
+        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lbLp.topMargin = dp(8);
+        setupDrawerCard.addView(liteRtBox, lbLp);
 
         LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -294,18 +410,54 @@ public class MainActivity extends AppCompatActivity {
         root.addView(chipsScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // 4. Floating Smoked Glass Composer Dock
+        // 4. Floating Smoked Glass Composer Dock (with Image / PDF Attachment Strip)
         composerWrap = new LinearLayout(this);
-        composerWrap.setPadding(dp(14), dp(6), dp(14), dp(12));
+        composerWrap.setOrientation(LinearLayout.VERTICAL);
+        composerWrap.setPadding(dp(14), dp(4), dp(14), dp(12));
+
+        attachmentChipBar = new LinearLayout(this);
+        attachmentChipBar.setOrientation(LinearLayout.HORIZONTAL);
+        attachmentChipBar.setGravity(Gravity.CENTER_VERTICAL);
+        attachmentChipBar.setPadding(dp(10), dp(6), dp(8), dp(6));
+        attachmentChipBar.setBackground(GlassUi.glassCard(this, 18, false));
+        attachmentChipBar.setVisibility(View.GONE);
+
+        attachmentThumb = new ImageView(this);
+        attachmentThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        thLp.rightMargin = dp(8);
+        attachmentChipBar.addView(attachmentThumb, thLp);
+
+        attachmentLabelTv = new TextView(this);
+        attachmentLabelTv.setTextColor(GlassUi.TEXT_PRIMARY);
+        attachmentLabelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        attachmentLabelTv.setMaxLines(1);
+        attachmentChipBar.addView(attachmentLabelTv, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button removeAttachBtn = GlassUi.makeGlassButton(this, "✕", 11, false);
+        removeAttachBtn.setOnClickListener(v -> clearAttachment());
+        attachmentChipBar.addView(removeAttachBtn, new LinearLayout.LayoutParams(dp(26), dp(26)));
+
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        acLp.bottomMargin = dp(6);
+        composerWrap.addView(attachmentChipBar, acLp);
 
         LinearLayout composerPill = new LinearLayout(this);
         composerPill.setOrientation(LinearLayout.HORIZONTAL);
         composerPill.setGravity(Gravity.CENTER_VERTICAL);
-        composerPill.setPadding(dp(16), dp(7), dp(7), dp(7));
+        composerPill.setPadding(dp(7), dp(7), dp(7), dp(7));
         composerPill.setBackground(GlassUi.glassCard(this, 28, true));
 
+        attachBtn = GlassUi.makeGlassButton(this, "+", 17, false);
+        attachBtn.setOnClickListener(v -> pickImageOrPdfAttachment());
+        LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        atLp.rightMargin = dp(8);
+        composerPill.addView(attachBtn, atLp);
+
         promptInput = new EditText(this);
-        promptInput.setHint("Ask Gemini Nano or paste Hinglish...");
+        promptInput.setHint("Ask Gemini Nano or attach Image/PDF...");
         promptInput.setHintTextColor(GlassUi.TEXT_MUTED);
         promptInput.setTextColor(GlassUi.TEXT_PRIMARY);
         promptInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -358,7 +510,7 @@ public class MainActivity extends AppCompatActivity {
         welcomeTv.setPadding(0, dp(10), 0, dp(4));
         heroBox.addView(welcomeTv);
 
-        TextView capTv = new TextView(this);
+        capTv = new TextView(this);
         capTv.setText("Private spatial assistant powered by on-device Gemini Nano");
         capTv.setTextColor(GlassUi.TEXT_MUTED);
         capTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -463,8 +615,9 @@ public class MainActivity extends AppCompatActivity {
             e.getValue().setTextColor(active ? GlassUi.TEXT_PRIMARY : GlassUi.TEXT_MUTED);
         }
         if (promptInput != null) {
+            String activeLabel = rewriteEngine != null ? rewriteEngine.getActiveModelShortLabel() : "Gemini Nano";
             promptInput.setHint(ACTIVITY_CHAT.equals(selectedActivity)
-                    ? "Ask Gemini Nano anything offline..."
+                    ? "Ask " + activeLabel + " or attach Image/PDF..."
                     : "Enter Hinglish or English to transform...");
         }
     }
@@ -477,8 +630,25 @@ public class MainActivity extends AppCompatActivity {
 
     private void submitPrompt(String rawText) {
         String text = rawText != null ? rawText.trim() : "";
-        if (text.isEmpty() || isGenerating) return;
+        boolean hasDoc = attachedBitmap != null && !attachedBitmap.isRecycled();
+        if ((text.isEmpty() && !hasDoc) || isGenerating) return;
+        if (hasDoc && !ACTIVITY_CHAT.equals(selectedActivity)) {
+            selectedActivity = ACTIVITY_CHAT;
+            updateActivityChipsUi();
+        }
+        if (text.isEmpty() && hasDoc) {
+            text = "Analyze this attached image/document and extract all key information clearly.";
+        }
 
+        Bitmap docSnapshot = null;
+        String docTag = "";
+        if (hasDoc) {
+            docSnapshot = attachedBitmap.copy(Bitmap.Config.ARGB_8888, false);
+            docTag = attachedLabel;
+            clearAttachment();
+        }
+
+        final String submittedText = text;
         starterCardsBox.setVisibility(View.GONE);
         promptInput.setText("");
         isGenerating = true;
@@ -486,7 +656,7 @@ public class MainActivity extends AppCompatActivity {
         sendBtn.setAlpha(0.45f);
         heroOrb.setThinking(true);
 
-        appendUserBubble(text);
+        appendUserBubble(docTag.isEmpty() ? submittedText : ("[" + docTag + "]\n" + submittedText));
         TextView[] aiRefs = appendAiBubble(ACTIVITY_CHAT.equals(selectedActivity) ? "AuraType" : "Rewritten");
         TextView aiBodyTv = aiRefs[0];
         TextView aiMetaTv = aiRefs[1];
@@ -519,7 +689,10 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     aiBodyTv.setText(resultText);
-                    aiMetaTv.setText(elapsedMs + " ms · On-Device NPU");
+                    String engineTag = (errorOrInfo != null && !errorOrInfo.isEmpty())
+                            ? errorOrInfo
+                            : "On-Device NPU";
+                    aiMetaTv.setText(elapsedMs + " ms · " + engineTag);
                     if (aiCopyBtn != null) {
                         aiCopyBtn.setVisibility(View.VISIBLE);
                         aiCopyBtn.setOnClickListener(v -> {
@@ -530,7 +703,7 @@ public class MainActivity extends AppCompatActivity {
                             }
                         });
                     }
-                    recentTurns.add("User: " + text + "\nAssistant: " + resultText);
+                    recentTurns.add("User: " + submittedText + "\nAssistant: " + resultText);
                     if (recentTurns.size() > 6) recentTurns.remove(0);
                     scrollToBottom();
                 });
@@ -539,10 +712,13 @@ public class MainActivity extends AppCompatActivity {
 
         if (ACTIVITY_CHAT.equals(selectedActivity)) {
             String history = String.join("\n", recentTurns);
-            rewriteEngine.chat(text, history, cb);
+            rewriteEngine.chatMultimodal(submittedText, history, docSnapshot, cb);
         } else {
+            if (docSnapshot != null && !docSnapshot.isRecycled()) {
+                docSnapshot.recycle();
+            }
             GeminiRewriteEngine.Mode m = GeminiRewriteEngine.Mode.valueOf(selectedActivity);
-            rewriteEngine.rewrite(text, m, cb);
+            rewriteEngine.rewrite(submittedText, m, cb);
         }
     }
 
@@ -583,7 +759,8 @@ public class MainActivity extends AppCompatActivity {
         cLp.bottomMargin = dp(12);
 
         TextView bodyTv = new TextView(this);
-        bodyTv.setText("Thinking locally on Gemini Nano...");
+        String activeLabel = rewriteEngine != null ? rewriteEngine.getActiveModelShortLabel() : "Gemini Nano";
+        bodyTv.setText("Thinking locally on " + activeLabel + "...");
         bodyTv.setTextColor(GlassUi.TEXT_PRIMARY);
         bodyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         bodyTv.setLineSpacing(0f, 1.30f);
@@ -678,7 +855,17 @@ public class MainActivity extends AppCompatActivity {
 
     private void refreshStatuses() {
         lastOrbConnected = GlowAccessibilityService.isServiceConnected();
-        orbStatusPill.setText(lastOrbConnected ? "● Orb Active" : "● Orb Setup Needed");
+        boolean enabledInSettings = isAccessibilityEnabledInSettings();
+        if (lastOrbConnected) {
+            orbStatusPill.setText("● Orb Active");
+            setupHintText.setText("Enable Accessibility so the floating AuraType sphere appears automatically beside your keyboard in WhatsApp, Messages, and Telegram.");
+        } else if (enabledInSettings) {
+            orbStatusPill.setText("● Orb Re-bind Needed");
+            setupHintText.setText("AuraType Assistant is enabled in Settings but unbound after an app update. Tap Accessibility and toggle AuraType Assistant OFF then ON.");
+        } else {
+            orbStatusPill.setText("● Orb Setup Needed");
+            setupHintText.setText("Enable Accessibility so the floating AuraType sphere appears automatically beside your keyboard in WhatsApp, Messages, and Telegram.");
+        }
         styleStatusPill(orbStatusPill, lastOrbConnected);
 
         if (!lastOrbConnected && !studioOpen && setupDrawerCard.getVisibility() == View.GONE) {
@@ -686,15 +873,376 @@ public class MainActivity extends AppCompatActivity {
         }
 
         if (rewriteEngine != null) {
+            refreshModelUi();
             rewriteEngine.checkStatus((code, label, err) -> runOnUiThread(() -> {
                 lastNanoCode = code;
                 lastNanoLabel = label;
                 boolean ready = code == FeatureStatus.AVAILABLE;
-                nanoStatusPill.setText(ready ? "● Nano Ready" : "● AI: " + label);
-                styleStatusPill(nanoStatusPill, ready);
-                prepareNanoBtn.setVisibility(code == FeatureStatus.DOWNLOADABLE ? View.VISIBLE : View.GONE);
+                if (!rewriteEngine.isLiteRtSelected()) {
+                    nanoStatusPill.setText(ready ? "● Nano Ready" : "● Nano: " + label);
+                    styleStatusPill(nanoStatusPill, ready);
+                }
+                prepareNanoBtn.setVisibility(
+                        !rewriteEngine.isLiteRtSelected() && code == FeatureStatus.DOWNLOADABLE
+                                ? View.VISIBLE : View.GONE
+                );
             }));
         }
+    }
+
+    private void switchActiveEngine(String engine) {
+        if (rewriteEngine == null) return;
+        if (GeminiRewriteEngine.ENGINE_LITERT.equals(engine) && !rewriteEngine.isLiteRtConfigured()) {
+            Toast.makeText(this, "Import a .litertlm model file below first.", Toast.LENGTH_SHORT).show();
+            refreshModelUi();
+            return;
+        }
+        rewriteEngine.setActiveEngine(engine);
+        recentTurns.clear();
+        refreshStatuses();
+        Toast.makeText(
+                this,
+                "Active AI: " + rewriteEngine.getActiveModelShortLabel(),
+                Toast.LENGTH_SHORT
+        ).show();
+    }
+
+    private void refreshModelUi() {
+        if (rewriteEngine == null) return;
+        boolean useLiteRt = rewriteEngine.isLiteRtSelected();
+        boolean hasLiteRt = rewriteEngine.isLiteRtConfigured();
+        boolean loaded = rewriteEngine.isLiteRtLoaded();
+        String liteRtShort = rewriteEngine.getLiteRtShortName();
+
+        if (modelNanoBtn != null) {
+            modelNanoBtn.setBackground(!useLiteRt ? GlassUi.glassCapsule(this, true) : null);
+            modelNanoBtn.setTextColor(!useLiteRt ? GlassUi.TEXT_PRIMARY : GlassUi.TEXT_MUTED);
+        }
+        if (modelLiteRtBtn != null) {
+            modelLiteRtBtn.setText(hasLiteRt ? liteRtShort : "Gemma 4 (.litertlm)");
+            modelLiteRtBtn.setBackground(useLiteRt ? GlassUi.glassCapsule(this, true) : null);
+            modelLiteRtBtn.setTextColor(useLiteRt ? GlassUi.TEXT_PRIMARY : GlassUi.TEXT_MUTED);
+        }
+        if (subTv != null) {
+            subTv.setText(useLiteRt
+                    ? "On-Device " + liteRtShort + " · Offline"
+                    : "On-Device Gemini Nano · Offline");
+        }
+        if (capTv != null) {
+            capTv.setText(useLiteRt
+                    ? "Private spatial assistant powered by on-device " + liteRtShort
+                    : "Private spatial assistant powered by on-device Gemini Nano");
+        }
+        if (useLiteRt && nanoStatusPill != null) {
+            String backend = rewriteEngine.getLiteRtBackendLabel();
+            if (loaded) {
+                nanoStatusPill.setText("● " + liteRtShort + (backend.isEmpty() ? " · RAM" : " · " + backend));
+                styleStatusPill(nanoStatusPill, true);
+            } else {
+                nanoStatusPill.setText("● " + liteRtShort + " (Unloaded)");
+                styleStatusPill(nanoStatusPill, false);
+            }
+        }
+        if (liteRtInfoTv != null) {
+            if (hasLiteRt) {
+                String sz = formatSize(rewriteEngine.getLiteRtSizeBytes());
+                String ram = loaded
+                        ? "Loaded in RAM (" + (rewriteEngine.getLiteRtBackendLabel().isEmpty() ? "Ready" : rewriteEngine.getLiteRtBackendLabel()) + ")"
+                        : "Unloaded (0 MB RAM · auto-loads when used)";
+                liteRtInfoTv.setText("Model: " + rewriteEngine.getLiteRtModelName()
+                        + (sz.isEmpty() ? "" : " · " + sz)
+                        + "\nStatus: " + ram);
+            } else {
+                liteRtInfoTv.setText("No .litertlm imported. Note: Android blocks direct access to AI Edge Gallery's private folder — import your Gemma 4 .litertlm file from Downloads or storage.");
+            }
+        }
+        if (loadLiteRtBtn != null) {
+            loadLiteRtBtn.setEnabled(hasLiteRt && !loaded);
+            loadLiteRtBtn.setAlpha(hasLiteRt && !loaded ? 1f : 0.42f);
+            loadLiteRtBtn.setText(loaded ? "In RAM ✓" : "Load RAM");
+        }
+        if (unloadLiteRtBtn != null) {
+            unloadLiteRtBtn.setEnabled(loaded);
+            unloadLiteRtBtn.setAlpha(loaded ? 1f : 0.42f);
+        }
+        if (clearLiteRtBtn != null) {
+            clearLiteRtBtn.setEnabled(hasLiteRt);
+            clearLiteRtBtn.setAlpha(hasLiteRt ? 1f : 0.42f);
+        }
+        if (gpuToggleBtn != null) {
+            boolean gpu = rewriteEngine.isLiteRtUseGpu();
+            gpuToggleBtn.setText(gpu ? "GPU: ON (Auto CPU)" : "GPU: OFF (CPU)");
+        }
+        updateActivityChipsUi();
+    }
+
+    private void pickLiteRtModelFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQ_PICK_LITERT);
+        } catch (Exception e) {
+            Toast.makeText(this, "No file picker available.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_LITERT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            String displayName = "gemma-4.litertlm";
+            try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (idx >= 0 && cursor.getString(idx) != null) {
+                        displayName = cursor.getString(idx);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (liteRtInfoTv != null) {
+                liteRtInfoTv.setText("Importing " + displayName + " into AuraType private storage...");
+            }
+            if (importLiteRtBtn != null) {
+                importLiteRtBtn.setEnabled(false);
+            }
+            rewriteEngine.importLiteRtModel(uri, displayName, (ok, message) -> runOnUiThread(() -> {
+                if (importLiteRtBtn != null) importLiteRtBtn.setEnabled(true);
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                refreshStatuses();
+            }));
+            return;
+        }
+        if (requestCode == REQ_PICK_ATTACHMENT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            handlePickedAttachment(data.getData());
+        }
+    }
+
+    private boolean isAccessibilityEnabledInSettings() {
+        try {
+            String enabled = Settings.Secure.getString(
+                    getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            return enabled != null && enabled.contains(getPackageName() + "/");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void pickImageOrPdfAttachment() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "application/pdf"});
+        try {
+            startActivityForResult(intent, REQ_PICK_ATTACHMENT);
+        } catch (Exception e) {
+            Toast.makeText(this, "No file picker available.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void clearAttachment() {
+        if (attachedBitmap != null && !attachedBitmap.isRecycled()) {
+            attachedBitmap.recycle();
+        }
+        attachedBitmap = null;
+        attachedLabel = "";
+        if (attachmentThumb != null) attachmentThumb.setImageBitmap(null);
+        if (attachmentChipBar != null) attachmentChipBar.setVisibility(View.GONE);
+    }
+
+    private void handlePickedAttachment(Uri uri) {
+        String name = "Attachment";
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && c.getString(idx) != null) {
+                    name = c.getString(idx);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        final String fileName = name;
+        String mime = getContentResolver().getType(uri);
+        final boolean isPdf = (mime != null && mime.equalsIgnoreCase("application/pdf"))
+                || fileName.toLowerCase(Locale.US).endsWith(".pdf");
+
+        Toast.makeText(this, "Reading " + fileName + "...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            Bitmap decoded = null;
+            String label = fileName;
+            try {
+                if (isPdf) {
+                    PdfDecodeResult pdfRes = renderPdfToBitmap(uri);
+                    decoded = pdfRes.bitmap;
+                    label = fileName + " (" + pdfRes.renderedPages + "/" + pdfRes.totalPages + "p)";
+                } else {
+                    decoded = decodeImageUri(uri, 1280);
+                }
+            } catch (Throwable ignored) {
+            }
+            final Bitmap finalBmp = decoded;
+            final String finalLabel = label;
+            runOnUiThread(() -> {
+                if (finalBmp == null) {
+                    Toast.makeText(MainActivity.this, "Could not read image or PDF.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                clearAttachment();
+                attachedBitmap = finalBmp;
+                attachedLabel = finalLabel;
+                if (attachmentThumb != null) attachmentThumb.setImageBitmap(finalBmp);
+                if (attachmentLabelTv != null) attachmentLabelTv.setText(finalLabel);
+                if (attachmentChipBar != null) attachmentChipBar.setVisibility(View.VISIBLE);
+                if (!ACTIVITY_CHAT.equals(selectedActivity)) {
+                    selectedActivity = ACTIVITY_CHAT;
+                    updateActivityChipsUi();
+                }
+                Toast.makeText(MainActivity.this, "Attached " + finalLabel, Toast.LENGTH_SHORT).show();
+            });
+        }).start();
+    }
+
+    private Bitmap decodeImageUri(Uri uri, int maxDim) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return null;
+            BitmapFactory.decodeStream(is, null, bounds);
+        }
+        int sample = 1;
+        int w = bounds.outWidth;
+        int h = bounds.outHeight;
+        while (w / sample > maxDim * 2 || h / sample > maxDim * 2) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return null;
+            Bitmap raw = BitmapFactory.decodeStream(is, null, opts);
+            if (raw == null) return null;
+            float scale = Math.min(1.0f, (float) maxDim / Math.max(raw.getWidth(), raw.getHeight()));
+            if (scale < 1.0f) {
+                Bitmap scaled = Bitmap.createScaledBitmap(
+                        raw,
+                        Math.max(1, Math.round(raw.getWidth() * scale)),
+                        Math.max(1, Math.round(raw.getHeight() * scale)),
+                        true
+                );
+                if (scaled != raw) raw.recycle();
+                return scaled;
+            }
+            return raw;
+        }
+    }
+
+    private static final class PdfDecodeResult {
+        final Bitmap bitmap;
+        final int renderedPages;
+        final int totalPages;
+
+        PdfDecodeResult(Bitmap bitmap, int renderedPages, int totalPages) {
+            this.bitmap = bitmap;
+            this.renderedPages = renderedPages;
+            this.totalPages = totalPages;
+        }
+    }
+
+    private PdfDecodeResult renderPdfToBitmap(Uri uri) throws Exception {
+        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+            if (pfd == null) return new PdfDecodeResult(null, 0, 0);
+            try (PdfRenderer renderer = new PdfRenderer(pfd)) {
+                int total = renderer.getPageCount();
+                if (total <= 0) return new PdfDecodeResult(null, 0, 0);
+                int pagesToRender = Math.min(2, total);
+                List<Bitmap> pageBmps = new ArrayList<>();
+                int maxW = 0;
+                int sumH = 0;
+                int targetW = 1024;
+                for (int i = 0; i < pagesToRender; i++) {
+                    PdfRenderer.Page page = renderer.openPage(i);
+                    int pw = page.getWidth();
+                    int ph = page.getHeight();
+                    int outW = targetW;
+                    int outH = Math.max(1, Math.round(ph * ((float) outW / Math.max(1, pw))));
+                    Bitmap bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+                    bmp.eraseColor(Color.WHITE);
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    page.close();
+                    pageBmps.add(bmp);
+                    maxW = Math.max(maxW, outW);
+                    sumH += outH;
+                }
+                if (pageBmps.size() == 1) {
+                    return new PdfDecodeResult(pageBmps.get(0), 1, total);
+                }
+                Bitmap stitched = Bitmap.createBitmap(maxW, sumH, Bitmap.Config.ARGB_8888);
+                stitched.eraseColor(Color.WHITE);
+                Canvas canvas = new Canvas(stitched);
+                int y = 0;
+                for (Bitmap pb : pageBmps) {
+                    canvas.drawBitmap(pb, 0, y, null);
+                    y += pb.getHeight();
+                    pb.recycle();
+                }
+                return new PdfDecodeResult(stitched, pagesToRender, total);
+            }
+        }
+    }
+
+    private void loadLiteRtToRam() {
+        if (rewriteEngine == null) return;
+        if (loadLiteRtBtn != null) {
+            loadLiteRtBtn.setEnabled(false);
+            loadLiteRtBtn.setText("Loading...");
+        }
+        rewriteEngine.loadLiteRtModel((ok, msg) -> runOnUiThread(() -> {
+            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+            refreshStatuses();
+        }));
+    }
+
+    private void unloadLiteRtFromRam() {
+        if (rewriteEngine == null) return;
+        rewriteEngine.unloadLiteRtModel((ok, msg) -> runOnUiThread(() -> {
+            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+            refreshStatuses();
+        }));
+    }
+
+    private void clearLiteRtModel() {
+        if (rewriteEngine == null) return;
+        rewriteEngine.clearLiteRtModel((ok, msg) -> runOnUiThread(() -> {
+            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+            refreshStatuses();
+        }));
+    }
+
+    private void toggleLiteRtGpu() {
+        if (rewriteEngine == null) return;
+        boolean next = !rewriteEngine.isLiteRtUseGpu();
+        rewriteEngine.setLiteRtUseGpu(next);
+        if (rewriteEngine.isLiteRtLoaded()) {
+            rewriteEngine.unloadLiteRtModel((ok, msg) -> runOnUiThread(() -> {
+                Toast.makeText(MainActivity.this,
+                        "GPU preference updated (" + (next ? "GPU" : "CPU") + "). Reload or send a message.",
+                        Toast.LENGTH_SHORT).show();
+                refreshStatuses();
+            }));
+        } else {
+            refreshModelUi();
+        }
+    }
+
+    private String formatSize(long bytes) {
+        if (bytes <= 0L) return "";
+        if (bytes >= 1024L * 1024L * 1024L) {
+            return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+        return (bytes / (1024L * 1024L)) + " MB";
     }
 
     private TextView makeStatusPill(String text) {

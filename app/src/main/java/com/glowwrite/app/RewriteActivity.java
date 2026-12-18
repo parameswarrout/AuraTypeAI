@@ -47,6 +47,7 @@ public class RewriteActivity extends AppCompatActivity {
     private Button replaceBtn;
     private Button copyBtn;
     private Button retryBtn;
+    private Button modelSwitchBtn;
     private final Map<GeminiRewriteEngine.Mode, Button> modeButtons = new EnumMap<>(GeminiRewriteEngine.Mode.class);
 
     private GeminiRewriteEngine.Mode currentMode = GeminiRewriteEngine.Mode.SMART_FIX;
@@ -64,6 +65,7 @@ public class RewriteActivity extends AppCompatActivity {
 
         buildUi(initialDraft.trim());
         updateModeButtonsUi();
+        updateModelSwitchUi();
 
         if (!initialDraft.trim().isEmpty()) {
             runRewrite(currentMode);
@@ -136,6 +138,14 @@ public class RewriteActivity extends AppCompatActivity {
         titleCol.addView(titleTv);
         titleCol.addView(statusText);
         head.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        modelSwitchBtn = GlassUi.makeGlassButton(this, "Nano ⇄", 11, false);
+        modelSwitchBtn.setPadding(dp(10), 0, dp(10), 0);
+        modelSwitchBtn.setOnClickListener(v -> toggleRewriteModel());
+        LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
+        msLp.rightMargin = dp(6);
+        head.addView(modelSwitchBtn, msLp);
 
         Button closeBtn = GlassUi.makeGlassButton(this, "✕", 12, false);
         closeBtn.setOnClickListener(v -> closeCleanly());
@@ -287,8 +297,9 @@ public class RewriteActivity extends AppCompatActivity {
 
         currentOutputText = "";
         miniOrb.setThinking(true);
-        statusText.setText(mode.label + " · Thinking locally...");
-        outputText.setText("Rewriting locally...");
+        String activeModel = rewriteEngine != null ? rewriteEngine.getActiveModelShortLabel() : "Gemini Nano";
+        statusText.setText(mode.label + " · " + activeModel + "...");
+        outputText.setText("Rewriting locally on " + activeModel + "...");
         setActionButtonsEnabled(false);
 
         rewriteEngine.rewrite(draft, mode, new GeminiRewriteEngine.RewriteCallback() {
@@ -316,7 +327,10 @@ public class RewriteActivity extends AppCompatActivity {
                     }
                     currentOutputText = rewrittenText;
                     outputText.setText(rewrittenText);
-                    statusText.setText(mode.label + " · " + elapsedMs + " ms (Offline)");
+                    String engineInfo = (errorOrInfo != null && !errorOrInfo.isEmpty())
+                            ? errorOrInfo
+                            : "Offline";
+                    statusText.setText(mode.label + " · " + elapsedMs + " ms · " + engineInfo);
                     setActionButtonsEnabled(true);
                 });
             }
@@ -366,6 +380,40 @@ public class RewriteActivity extends AppCompatActivity {
             boolean active = e.getKey() == currentMode;
             e.getValue().setBackground(GlassUi.glassCapsule(this, active));
             e.getValue().setTextColor(active ? GlassUi.TEXT_PRIMARY : GlassUi.TEXT_MUTED);
+        }
+    }
+
+    private void updateModelSwitchUi() {
+        if (modelSwitchBtn == null || rewriteEngine == null) return;
+        boolean useLiteRt = rewriteEngine.isLiteRtSelected();
+        String label = useLiteRt ? rewriteEngine.getLiteRtShortName() + " ⇄" : "Nano ⇄";
+        modelSwitchBtn.setText(label);
+        modelSwitchBtn.setBackground(GlassUi.glassCapsule(this, useLiteRt));
+        modelSwitchBtn.setTextColor(useLiteRt ? GlassUi.ACCENT_EMERALD : GlassUi.TEXT_PRIMARY);
+    }
+
+    private void toggleRewriteModel() {
+        if (rewriteEngine == null) return;
+        boolean currentlyLiteRt = rewriteEngine.isLiteRtSelected();
+        if (!currentlyLiteRt && !rewriteEngine.isLiteRtConfigured()) {
+            Toast.makeText(
+                    this,
+                    "Import a .litertlm model in AuraType Setup first (using Gemini Nano).",
+                    Toast.LENGTH_SHORT
+            ).show();
+            return;
+        }
+        String next = currentlyLiteRt
+                ? GeminiRewriteEngine.ENGINE_AICORE
+                : GeminiRewriteEngine.ENGINE_LITERT;
+        rewriteEngine.setActiveEngine(next);
+        updateModelSwitchUi();
+        Toast.makeText(this, "Switched to " + rewriteEngine.getActiveModelShortLabel(), Toast.LENGTH_SHORT).show();
+        String draft = draftInput != null && draftInput.getText() != null
+                ? draftInput.getText().toString().trim()
+                : "";
+        if (!draft.isEmpty()) {
+            runRewrite(currentMode);
         }
     }
 
